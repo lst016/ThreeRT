@@ -140,7 +140,7 @@ pub fn install(c: Ctx, native: Value) {
     }));
 
     #[cfg(feature = "transport")]
-    transport::install(c, net);
+    transport::install(c, native, net);
     #[cfg(not(feature = "transport"))]
     install_transport(c, net);
 

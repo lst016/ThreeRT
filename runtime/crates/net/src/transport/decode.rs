@@ -5,9 +5,10 @@
 mod imp {
     use std::ffi::c_void;
 
-    const ALG_ZLIB: i32 = 0x205; // raw DEFLATE (RFC 1951)
+    const ALG_ZLIB: i32 = 0x205; // raw DEFLATE (RFC 1951), Apple compression.h COMPRESSION_ZLIB
     const ALG_BROTLI: i32 = 0xB02; // macOS 12+
-    const OP_DECODE: i32 = 1;
+    const OP_ENCODE: i32 = 0; // Apple compression.h COMPRESSION_STREAM_ENCODE
+    const OP_DECODE: i32 = 1; // Apple compression.h COMPRESSION_STREAM_DECODE
     const STATUS_OK: i32 = 0;
     const STATUS_END: i32 = 1;
     const FLAG_FINALIZE: i32 = 1;
@@ -106,6 +107,106 @@ mod imp {
     pub fn inflate_brotli(data: &[u8]) -> Result<Vec<u8>, String> {
         inflate(ALG_BROTLI, data).map(|r| r.0)
     }
+
+    // IEEE 802.3 reflected CRC-32 (RFC 1952 §8.1.1.6.2, polynomial 0xedb88320).
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { 0xedb8_8320 ^ (crc >> 1) } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+
+    pub fn gzip_codec(input: &[u8], decompress: bool, limit: usize) -> Result<Vec<u8>, String> {
+        if input.len() > limit {
+            return Err("Input exceeds size limit".into());
+        }
+        if decompress {
+            // Single RFC 1952 member with CRC-32 and ISIZE trailer validation.
+            if input.len() < 18 || input[0] != 0x1f || input[1] != 0x8b || input[2] != 8 {
+                return Err("not gzip".into());
+            }
+            let flags = input[3];
+            let mut i = 10usize;
+            if flags & 4 != 0 {
+                let n = usize::from(*input.get(i).ok_or("short header")?)
+                    | (usize::from(*input.get(i + 1).ok_or("short header")?) << 8);
+                i += 2 + n;
+            }
+            for bit in [8u8, 16] {
+                if flags & bit != 0 {
+                    while *input.get(i).ok_or("short header")? != 0 {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            if flags & 2 != 0 {
+                i += 2;
+            }
+            let body = input.get(i..).ok_or("short header")?;
+            if body.len() < 8 {
+                return Err("short trailer".into());
+            }
+            let (deflate_body, trailer) = body.split_at(body.len() - 8);
+            let (out, used) = inflate(ALG_ZLIB, deflate_body)?;
+            if out.len() > limit {
+                return Err("Body exceeds size limit".into());
+            }
+            if used != deflate_body.len() {
+                return Err("Trailing data".into());
+            }
+            let want_crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+            let want_len = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
+            if crc32(&out) != want_crc || (out.len() as u32) != want_len {
+                return Err("corrupt gzip trailer".into());
+            }
+            return Ok(out);
+        }
+
+        let mut s = CompressionStream {
+            dst_ptr: std::ptr::null_mut(),
+            dst_size: 0,
+            src_ptr: std::ptr::null(),
+            src_size: 0,
+            state: std::ptr::null_mut(),
+        };
+        if unsafe { compression_stream_init(&mut s, OP_ENCODE, ALG_ZLIB) } != STATUS_OK {
+            return Err("encoder unavailable".into());
+        }
+        s.src_ptr = input.as_ptr();
+        s.src_size = input.len();
+        // RFC 1952 §2.3.1 10-byte header (ID1=0x1f, ID2=0x8b, CM=8, OS=3 Unix).
+        let mut out = Vec::with_capacity(input.len() / 2 + 64);
+        out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0x03]);
+        let status = loop {
+            if out.capacity() - out.len() < 4096 {
+                out.reserve(out.capacity().max(4096));
+            }
+            let spare = out.capacity() - out.len();
+            s.dst_ptr = unsafe { out.as_mut_ptr().add(out.len()) };
+            s.dst_size = spare;
+            let st = unsafe { compression_stream_process(&mut s, FLAG_FINALIZE) };
+            let produced = spare - s.dst_size;
+            unsafe { out.set_len(out.len() + produced) };
+            if out.len() + 8 > limit {
+                break Err("Compressed size exceeds limit".to_string());
+            }
+            match st {
+                STATUS_END => break Ok(()),
+                STATUS_OK => {}
+                _ => break Err("encode failed".to_string()),
+            }
+        };
+        unsafe { compression_stream_destroy(&mut s) };
+        status?;
+        out.extend_from_slice(&crc32(input).to_le_bytes());
+        out.extend_from_slice(&(input.len() as u32).to_le_bytes());
+        Ok(out)
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -137,6 +238,37 @@ mod imp {
         dec.read_to_end(&mut out).map_err(|e| format!("brotli: {e}"))?;
         Ok(out)
     }
+
+    pub fn gzip_codec(input: &[u8], decompress: bool, limit: usize) -> Result<Vec<u8>, String> {
+        use std::io::Write;
+        if input.len() > limit {
+            return Err("Input exceeds size limit".into());
+        }
+        if decompress {
+            let mut stream = flate2::bufread::GzDecoder::new(input);
+            let mut result = Vec::new();
+            (&mut stream).take(limit as u64 + 1).read_to_end(&mut result).map_err(|e| e.to_string())?;
+            if result.len() > limit {
+                return Err("Body exceeds size limit".into());
+            }
+            if !stream.into_inner().is_empty() {
+                return Err("Trailing data".into());
+            }
+            return Ok(result);
+        }
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(input).map_err(|e| e.to_string())?;
+        let result = encoder.finish().map_err(|e| e.to_string())?;
+        if result.len() > limit {
+            return Err("Compressed size exceeds limit".into());
+        }
+        Ok(result)
+    }
+}
+
+/// Bounded whole-body GZIP codec backing `CompressionStream("gzip")` and `DecompressionStream("gzip")`.
+pub fn gzip_codec(input: &[u8], decompress: bool, limit: usize) -> Result<Vec<u8>, String> {
+    imp::gzip_codec(input, decompress, limit)
 }
 
 /// Undo a `Content-Encoding` header value (codings apply in order, so they are undone in reverse).
@@ -171,5 +303,11 @@ mod tests {
         let br = [0x1b, 0x10, 0x00, 0xf8, 0x8d, 0x94, 0x6e, 0xde, 0x44, 0x55, 0x86, 0x96, 0x6c, 0x20, 0x6f, 0x01, 0x4f, 0x1c, 0x60, 0x1c];
         assert_eq!(decode("br", br.to_vec()).unwrap(), b"hello hello hello");
         assert!(decode("gzip", b"garbage!garbage!garbage!".to_vec()).is_err());
+
+        let msg = b"Wending Zhanguo ThreeRT Apple Metal CompressionStream roundtrip! ".repeat(256);
+        let compressed = gzip_codec(&msg, false, 4 << 20).unwrap();
+        assert_eq!(&compressed[..3], &[0x1f, 0x8b, 0x08]);
+        let roundtrip = gzip_codec(&compressed, true, 4 << 20).unwrap();
+        assert_eq!(roundtrip, msg);
     }
 }

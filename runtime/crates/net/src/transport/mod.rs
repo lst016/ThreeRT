@@ -232,7 +232,24 @@ fn socket(id: u32) -> Option<Arc<ws::Shared>> {
 
 // ---------------------------------------------------------------- install
 
-pub(crate) fn install(c: Ctx, net: Value) {
+pub(crate) fn install(c: Ctx, native: Value, net: Value) {
+    const GZIP_LIMIT: usize = 256 * 1024 * 1024;
+    let sys = native.get(c, "sys");
+    if sys.is_object(c) && sys.get(c, "gzip").is_undefined(c) {
+        sys.set(
+            c,
+            "gzip",
+            c.function(|c, _, args| {
+                let [src, mode] = args else {
+                    return Err("Expected body and mode".into());
+                };
+                let decompress = mode.to_num(c) == 1.0;
+                let input = src.bytes(c).ok_or("Expected byte array")?;
+                let result = decode::gzip_codec(input, decompress, GZIP_LIMIT)?;
+                Ok(c.array_buffer(result))
+            }),
+        );
+    }
     let def = |name: &str, f: Value| net.set(c, name, f);
     def("features", c.array(&["fetch", "websocket"].map(|f| c.str(f))));
     // fetch(id, method, url, [name, value, …], body, redirect: 0 follow | 1 error | 2 manual)
