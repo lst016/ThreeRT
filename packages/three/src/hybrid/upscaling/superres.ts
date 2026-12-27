@@ -27,6 +27,8 @@ const View = struct("View", {
   old: vec4f,
   oldX: vec4f,
   oldY: vec4f,
+  /** From a stored motion to one in the picture's coordinates. */
+  motionScale: vec2f,
 });
 
 const shader = new Shader("ThreeRT super resolution", /* wgsl */ `
@@ -59,7 +61,7 @@ fn away(z: f32) -> f32 {
       far = max(far, d);
     }
   }
-  let motion = textureLoad(velocity, nearest, 0).xy * vec2f(0.5, -0.5);
+  let motion = textureLoad(velocity, nearest, 0).xy * view.motionScale;
   let uv = (at.xy + view.jitter) / view.size;
   let old = (uv - motion) * view.size - view.oldJitter - 0.5;
   // The range of distances seen here has to meet the one that was there. A layer that is only next to this sample
@@ -140,14 +142,16 @@ fn remember(uv: vec2f) -> vec4f {
   let changing = saturate(motion.w * 0.4);
   // How much the closest sample of this frame says about this output pixel.
   let off = f * view.outputSize / view.size;
-  let fresh = mix(exp(-2.0 * dot(off, off)), 0.5, moving);
   var old = vec4f(0.0);
   if (inside && motion.z > 0.0) {
     if (speed < 0.02) { old = textureLoad(history, vec2i(at.xy), 0); } else { old = remember(past); }
   }
   old.a *= motion.z;
+  let close = exp(-2.0 * dot(off, off));
+  // What just came into sight has only a few samples. Were each of them to count by its place, their grid would show.
+  let fresh = mix(close, max(close, mix(0.5, 0.08, saturate(old.a * 0.3))), moving);
   // Samples of a surface that just came into sight are alone. A wider filter hides their size and their aliasing.
-  let tight = mix(1.1, 2.3, saturate(old.a * 0.3) * (1.0 - moving));
+  let tight = mix(mix(1.1, 1.5, changing), 2.3, saturate(old.a * 0.3));
   var mean = vec3f(0.0);
   var square = vec3f(0.0);
   var low = vec3f(1e4);
@@ -181,16 +185,18 @@ fn remember(uv: vec2f) -> vec4f {
   }
   mean /= around;
   let spread = sqrt(max(square / around - mean * mean, vec3f(0.0)));
-  let width = spread * mix(1.9, 1.15, moving) + 1e-4;
+  // Under a camera that moves, what stands still keeps the wider bounds: its fine texture is in the history alone.
+  let strict = max(changing, moving * 0.25);
+  let width = spread * mix(1.9, 1.3, strict) + 1e-4;
   // At rest any color of the neighbourhood can be the right one: a line thinner than a sample is hit now and then.
-  let lower = mix(min(low, mean - width), mean - width, moving);
-  let upper = mix(max(high, mean + width), mean + width, moving);
+  let lower = mix(min(low, mean - width), mean - width, strict);
+  let upper = mix(max(high, mean + width), mean + width, strict);
   let bounded = clamp(old.rgb, lower, upper);
   let refused = abs(old.x - bounded.x) / (max(old.x, bounded.x) + 0.02);
-  let memory = mix(mix(${MEMORY}.0, 4.0, saturate(speed * 0.1)), 0.0, changing);
+  let memory = mix(mix(${MEMORY}.0, 9.0, saturate(speed * 0.1)), 0.0, changing);
   let weight = min(old.a, memory) * (1.0 - 0.95 * smoothstep(0.04, 0.3, refused));
   // Without a history the wide filter hides the size of the samples.
-  let now = mix(soft.rgb / soft.w, clamp(sharp.rgb / sharp.w, low, high), saturate(weight * 0.4) * (1.0 - moving));
+  let now = mix(soft.rgb / soft.w, clamp(sharp.rgb / sharp.w, low, high), saturate(weight * 0.4));
   let total = weight + fresh;
   var color = mix(bounded, now, fresh / max(total, 1e-3));
   if (!(all(abs(color) < vec3f(4.0)))) { color = now; }
@@ -204,6 +210,8 @@ export interface SuperResolutionInput {
   depth: GPUTexture;
   /** The change of normalized device coordinates, as three/tsl's velocity. */
   velocity: GPUTexture;
+  /** The velocity holds the way back to the last frame instead, in input pixels. */
+  backwards?: boolean;
   output: GPUTexture;
   camera: THREE.PerspectiveCamera;
   /** The camera's projection without jitter. */
@@ -240,6 +248,7 @@ export class SuperResolution {
     view.outputSize.set([output.width, output.height]);
     view.oldJitter.set(view.jitter);
     view.jitter.set([input.dx, input.dy]);
+    view.motionScale.set(input.backwards ? [-1 / color.width, -1 / color.height] : [0.5, -0.5]);
     const [scaleX, scaleY, shiftX, shiftY] = view.lens;
     view.lens.set([p[0]!, p[5]!, p[8]!, p[9]!]);
     view.depthScale = p[10]!;

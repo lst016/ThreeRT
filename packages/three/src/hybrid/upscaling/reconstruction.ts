@@ -6,6 +6,7 @@ import { type planSampling, viewUpscaler, type HybridOptions, type HybridStats, 
 import { ViewBudget, ViewTimer } from "./resolution.ts";
 import type { RenderGraph } from "../graph/graph.ts";
 import { TemporalUpscale } from "./upscale.ts";
+import { SuperResolution } from "./superres.ts";
 import type { ReconstructionAPI, ReconstructionStatus } from "../../three-compat.ts";
 import { displayResolve } from "./resolve.ts";
 import { AttachmentResolve, canResolveAttachments } from "./attachments.ts";
@@ -62,6 +63,7 @@ export class Reconstruction {
   private readonly single = new THREE.RenderTarget(1, 1, { type: THREE.HalfFloatType });
   private attachments?: AttachmentResolve;
   private upscale?: TemporalUpscale;
+  private superResolution?: SuperResolution;
   private readonly graph: RenderGraph;
   readonly budget: ViewBudget;
   private readonly timer?: ViewTimer;
@@ -286,6 +288,10 @@ export class Reconstruction {
         // depth even for surfaces which did not contribute to ray lighting.
         if (request && shown.method === "temporal") {
           request.resolve(renderer,input,dx,dy,dispatched || params[34] !== 0);
+        } else if (shown.method === "temporal" && camera instanceof THREE.PerspectiveCamera && (iw < w || ih < h)) {
+          this.superResolution ??= new SuperResolution(this.graph.device);
+          this.superResolution.render({ frame: renderer.info.frame, color, depth: get(gbuffer.depthTexture!), velocity: temporal!.velocity!,
+            backwards: true, output: get(output), camera, projection, dx, dy, reset: dispatched || params[34] !== 0 });
         } else if (shown.method === "temporal") {
           this.upscale ??= new TemporalUpscale(this.graph);
           this.upscale.resolve({ frame: renderer.info.frame, color, motion: temporal!.velocity!, output: get(output), dx, dy,
@@ -314,6 +320,7 @@ export class Reconstruction {
     this.single.dispose();
     this.attachments?.dispose();
     this.upscale?.dispose();
+    this.superResolution?.dispose();
     this.output.dispose();
     this.material.dispose();
   }
