@@ -29,6 +29,7 @@ export { createMotionResolve, type ResolveOptions, type MotionResolve } from "./
 export type { HybridEffect } from "./hybrid/scene/effects.ts";
 export type { HybridVolume } from "./hybrid/materials/media.ts";
 export type { HybridDecal } from "./hybrid/scene/decals.ts";
+export type { HybridPosePalette, PoseIndexArray } from "./hybrid/scene/pose-palette.ts";
 export type { HitModel } from "./hybrid/materials/models.ts";
 export {
   coverageColors,

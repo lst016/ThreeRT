@@ -38,14 +38,15 @@ function releaseNative(handles: Set<NativeHandle>, h: NativeHandle) {
 
 // Only ordinary CPU-backed Three instances can be compared by their arrays.
 // A custom getter may synthesize a different pose or color on every call.
-function comparable(mesh: THREE.InstancedMesh) {
-  const { count, instanceMatrix: m, instanceColor: c } = mesh;
+function comparable(mesh: THREE.InstancedMesh, localMatrices?: THREE.InstancedBufferAttribute) {
+  const { count, instanceColor: c } = mesh;
+  const m = localMatrices ?? mesh.instanceMatrix;
   const plain = (a: THREE.InstancedBufferAttribute, width: number) =>
     a.array instanceof Float32Array && a.array.buffer instanceof ArrayBuffer &&
     a.itemSize === width && a.array.length >= count * width && !a.normalized;
   const p = THREE.BufferAttribute.prototype;
   return Number.isSafeInteger(count) && count > 0 && count <= (1 << 20) &&
-    mesh.getMatrixAt === THREE.InstancedMesh.prototype.getMatrixAt && plain(m, 16) &&
+    (localMatrices !== undefined || mesh.getMatrixAt === THREE.InstancedMesh.prototype.getMatrixAt) && plain(m, 16) &&
     (!c || (plain(c, 3) && c.getX === p.getX && c.getY === p.getY && c.getZ === p.getZ));
 }
 
@@ -214,8 +215,9 @@ class Batch {
 
   begin(mesh: THREE.Mesh, continuous: boolean, geometry: THREE.BufferGeometry, positions: GPUBuffer | null,
       indices: GPUBuffer | null, mask: number, history?: object, sections?: Uint32Array,
-      groups?: ReadonlyMap<THREE.Material,object>) {
+      groups?: ReadonlyMap<THREE.Material,object>, localMatrices?: THREE.InstancedBufferAttribute) {
     const instances = mesh instanceof THREE.InstancedMesh ? mesh : undefined;
+    const im = localMatrices ?? instances?.instanceMatrix;
     const p = geometry.getAttribute("position") as THREE.BufferAttribute;
     const idx = geometry.index;
     const material = mesh.material;
@@ -227,11 +229,11 @@ class Batch {
       b.positions === positions && b.position === p && b.pv === p.version && b.vertices === p.count &&
       b.indices === indices && b.index === idx && b.iv === idx?.version && b.elements === idx?.count &&
       b.width === idx?.array.BYTES_PER_ELEMENT && b.material === material && b.version === version &&
-      b.history === history && b.matrix === instances?.instanceMatrix && b.color === instances?.instanceColor;
+      b.history === history && b.matrix === im && b.color === instances?.instanceColor;
     if (!bound) this.bindings = {
       mask, geometry, sections, positions, position: p, pv: p.version, vertices: p.count,
       indices, index: idx, iv: idx?.version, elements: idx?.count, width: idx?.array.BYTES_PER_ELEMENT,
-      material, version, history, matrix: instances?.instanceMatrix, color: instances?.instanceColor,
+      material, version, history, matrix: im, color: instances?.instanceColor,
     };
     const reuse = this.sameGroups(groups) && continuous && bound && this.world.equals(mesh.matrixWorld);
     if (!reuse) this.world.copy(mesh.matrixWorld);
@@ -246,11 +248,11 @@ class Batch {
     this.slots.fill(CHANGED, reuse ? this.count : 0, mesh.count);
     this.count = mesh.count;
     this.singularCount = 0;
-    if (same && !positions && !instances.instanceColor) this.follow(instances.instanceMatrix, mesh.count);
+    if (same && !positions && !instances.instanceColor && !localMatrices) this.follow(im!, mesh.count);
     else {
-      this.revision = instances.instanceMatrix.version;
+      this.revision = im!.version;
       this.present = undefined;
-      this.diff(instances.instanceMatrix, this.local!, mesh.count, reuse, false);
+      this.diff(im!, this.local!, mesh.count, reuse, false);
     }
     if (instances.instanceColor) {
       this.colors ??= new Uint32Array(this.slots.length * 3);
@@ -275,8 +277,10 @@ class Batch {
     history?: object,
     sections?: Uint32Array,
     groups?: ReadonlyMap<THREE.Material, object>,
-    reshaped = false
+    reshaped = false,
+    localMatrices?: THREE.InstancedBufferAttribute
   ): number {
+    const im = localMatrices ?? mesh.instanceMatrix;
     const p = geometry.getAttribute("position") as THREE.BufferAttribute;
     const idx = geometry.index;
     const material = mesh.material;
@@ -287,12 +291,12 @@ class Batch {
       b.iv === idx?.version && b.elements === idx?.count && b.width === idx?.array.BYTES_PER_ELEMENT;
     const matSame = !!b && b.world === world && b.material === material && b.version === version;
     const bound = meshSame && matSame && b!.mask === mask && b!.sections === sections &&
-      b!.history === history && b!.matrix === mesh.instanceMatrix && b!.color === mesh.instanceColor;
+      b!.history === history && b!.matrix === im && b!.color === mesh.instanceColor;
     if (!bound) {
       this.bindings = {
         world, mask, geometry, sections, positions, position: p, pv, vertices: p.count,
         indices, index: idx, iv: idx?.version, elements: idx?.count, width: idx?.array.BYTES_PER_ELEMENT,
-        material, version, history, matrix: mesh.instanceMatrix, color: mesh.instanceColor,
+        material, version, history, matrix: im, color: mesh.instanceColor,
       };
     }
     const groupsSame = this.sameGroups(groups);
@@ -361,7 +365,7 @@ class Batch {
       h.primId,
       syncFlags,
       worldMatF64,
-      mesh.instanceMatrix.array as Float32Array,
+      im.array as Float32Array,
       colAttr ? (colAttr.array as Float32Array) : null,
       mesh.count,
       outU32
@@ -427,9 +431,9 @@ export class InstanceTracker {
   /** Without positions the mesh has no ray instances, and a slot only says that a copy is still what it was. */
   begin(mesh: THREE.Mesh, frame: number, geometry: THREE.BufferGeometry, positions: GPUBuffer | null,
       indices: GPUBuffer | null, mask: number, history?: object, sections?: Uint32Array,
-      groups?: ReadonlyMap<THREE.Material,object>) {
+      groups?: ReadonlyMap<THREE.Material,object>, localMatrices?: THREE.InstancedBufferAttribute) {
     const instances = mesh instanceof THREE.InstancedMesh ? mesh : undefined;
-    if (instances ? !comparable(instances) : mesh.count !== 1) return;
+    if (instances ? !comparable(instances, localMatrices) : mesh.count !== 1) return;
     const p = geometry.getAttribute("position") as THREE.BufferAttribute;
     const idx = geometry.index;
     if (p.usage === THREE.DynamicDrawUsage || idx?.usage === THREE.DynamicDrawUsage) return;
@@ -438,10 +442,10 @@ export class InstanceTracker {
       batch = new Batch(mesh.count, !!instances, false);
       this.batches.set(mesh, batch);
     } else {
-      batch.ensureCapacity(mesh.count, instances?.instanceMatrix.count ?? 1, !!instances, false);
+      batch.ensureCapacity(mesh.count, localMatrices?.count ?? instances?.instanceMatrix.count ?? 1, !!instances, false);
     }
     batch.begin(mesh, this.committed === frame - 1 && batch.frame === frame - 1,
-      geometry, positions, indices, mask, history, sections, groups);
+      geometry, positions, indices, mask, history, sections, groups, localMatrices);
     batch.frame = frame;
     return batch;
   }
@@ -459,10 +463,11 @@ export class InstanceTracker {
     history?: object,
     sections?: Uint32Array,
     groups?: ReadonlyMap<THREE.Material, object>,
-    reshaped = false
+    reshaped = false,
+    localMatrices?: THREE.InstancedBufferAttribute
   ): NativeSyncResult | undefined {
     if (world.parentMatrixBytes !== this.worldMatF64.byteLength) return;
-    if (!comparable(mesh) || mesh.morphTexture) return;
+    if (!comparable(mesh, localMatrices) || mesh.morphTexture) return;
     const p = geometry.getAttribute("position") as THREE.BufferAttribute;
     const idx = geometry.index;
     if (p.usage === THREE.DynamicDrawUsage || idx?.usage === THREE.DynamicDrawUsage) return;
@@ -471,7 +476,7 @@ export class InstanceTracker {
       batch = new Batch(mesh.count, true, true);
       this.batches.set(mesh, batch);
     } else {
-      batch.ensureCapacity(mesh.count, mesh.instanceMatrix.count, true, true);
+      batch.ensureCapacity(mesh.count, localMatrices?.count ?? mesh.instanceMatrix.count, true, true);
     }
     this.ensureOut(mesh.count);
     const continuous = this.committed === frame - 1 && batch.frame === frame - 1;
@@ -492,7 +497,8 @@ export class InstanceTracker {
       history,
       sections,
       groups,
-      reshaped
+      reshaped,
+      localMatrices
     );
     if (dirty === 0xffff_ffff) return;
     batch.frame = frame;

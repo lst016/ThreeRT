@@ -42,6 +42,7 @@ import { compositeOnly, problem, type HybridInspector, type HybridDraw } from ".
 import { RayGeometry } from "./scene/geometry.ts";
 import { setOutlinesApart } from "./scene/outlines.ts";
 import { BatchedObjects, isBatched } from "./scene/batched.ts";
+import { PosePaletteState, posePalette, posePaletteIssue } from "./scene/pose-palette.ts";
 import { ObjectVertices } from "./scene/instance-vertices.ts";
 import {
   CHANGED,
@@ -128,6 +129,8 @@ interface Drawn {
   batch?: ParticleBatch;
   /** Every copy has a shape of its own. */
   batched?: BatchedObjects;
+  /** Each copy picks one of a small set of static pose geometries. */
+  poses?: PosePaletteState;
   /** It stands for all shapes of this group. */
   group?: RayGroup;
 }
@@ -167,6 +170,7 @@ interface Copies {
   emitter: ReturnType<ReflectionEmitters["prepare"]>;
   reuse: boolean;
   batched?: BatchedObjects;
+  poses?: PosePaletteState;
 }
 
 // Outside of the loops over the scene, where a function would be made again for every mesh.
@@ -176,7 +180,8 @@ function waits(parts: readonly Part[], pending: ReadonlySet<number>) {
 }
 
 /** The record of a hit on a copy. Those of a batch begin at the triangles of its shape. */
-function surfaceOf(hits: BounceMaterials, { parts: [first], batched, surface }: Pick<Copies, "parts" | "batched" | "surface">, i: number) {
+function surfaceOf(hits: BounceMaterials, { parts: [first], batched, poses, surface }: Pick<Copies, "parts" | "batched" | "poses" | "surface">, i: number) {
+  if (poses) return poses.surfaceOf(i)!;
   if (!batched) return surface!;
   return hits.surface(first.hit!, batched.shapes[i]!.start / 3, first.decal, first.side, first.layer);
 }
@@ -307,7 +312,7 @@ export class SceneDraws {
     batched: undefined as BatchedObjects | undefined,
     shadowOnly: false,
     copies: 0,
-    issue: undefined as ReturnType<typeof geometryIssue>,
+    issue: undefined as ReturnType<typeof geometryIssue> | ReturnType<typeof posePaletteIssue>,
     instanceMorph: false,
     pose: false,
     animated: false,
@@ -342,6 +347,7 @@ export class SceneDraws {
   private readonly sections = new WeakMap<object, Uint32Array>();
   private opaqueCache = new WeakMap<THREE.Mesh, CachedOpaquePlan>();
   private readonly batched = new WeakMap<THREE.BatchedMesh, BatchedObjects>();
+  private posePalettes = new WeakMap<THREE.InstancedMesh, PosePaletteState>();
   private shapes = new WeakMap<RayGroup, KeptShape[]>();
   private shapeRows = new WeakMap<RayGroup, KeptRow>();
   /** The slots of the shapes of a group that are as they were. */
@@ -754,7 +760,11 @@ export class SceneDraws {
     // Three emits no draw for an empty instance range. Skip it before
     // compiling a material or retaining the previous frame's geometry.
     if (!copies) return;
-    const issue = geometryIssue(o);
+    let issue: ReturnType<typeof geometryIssue> | ReturnType<typeof posePaletteIssue> = geometryIssue(o);
+    if (!issue && !batch && !batched && !effect) {
+      const palette = posePalette(o);
+      if (palette) issue = posePaletteIssue(palette, copies);
+    }
     const instanceMorph = o instanceof THREE.InstancedMesh && !!o.morphTexture;
     const pose = !issue && !batch && meshPose(o, this.input.device.limits);
     // Vertices that only the GPU has take the same way as those of a pose.
@@ -857,6 +867,7 @@ export class SceneDraws {
       o.userData.threeRTTraced !== c.traced ||
       o.userData.threeRTComposite === true ||
       o.userData.threeRTDecal ||
+      o.userData.threeRTPoses != null ||
       o.onBeforeRender !== THREE.Object3D.prototype.onBeforeRender ||
       o.morphTargetInfluences?.length ||
       (o instanceof THREE.InstancedMesh && o.morphTexture) ||
@@ -1273,6 +1284,33 @@ export class SceneDraws {
       if (mask) preview.groups ||= (parts.length > 1 || placed || !!batch) && !!parts[0].hit;
       return;
     }
+    let poses: PosePaletteState | undefined;
+    if (
+      !preview &&
+      !deformed &&
+      !batched &&
+      !effect &&
+      !batch &&
+      !split &&
+      parts.length === 1 &&
+      o instanceof THREE.InstancedMesh &&
+      !o.morphTexture
+    ) {
+      const palette = posePalette(o);
+      if (palette) {
+        poses = this.posePalettes.get(o);
+        if (!poses) this.posePalettes.set(o, poses = new PosePaletteState(o.instanceMatrix.count));
+        poses.prepare(
+          o,
+          palette,
+          copies,
+          parts[0],
+          mixedGlass,
+          participates && (this.input.bounce || masked || layers) ? hits : undefined,
+          parts[0].hit
+        );
+      }
+    }
     if (effect) stats.effectInstances += batch?.count ?? (o as THREE.InstancedMesh).count;
     if (batch) stats.particleBatches++;
     const solid = opaque && !(layers || glass || decals || masked || tinted || effect || batch || shadowOnly);
@@ -1280,12 +1318,13 @@ export class SceneDraws {
     const culled = this.input.closedProxies ? o.userData.threeRTTraced === "only" : mask & 2 || still;
     const faces = mask && culled && rays.supportsSides ? facesOf(parts, parts.length > 1 || !!deformed?.instances) : 0;
     if (parts[0].side === THREE.BackSide) this.backs.push(visible.length);
-    visible.push({ o, owner, geometry, mask, faces, parts, sections, triangles, deformed, batch, batched, shadowOnly, solid });
+    visible.push({ o, owner, geometry, mask, faces, parts, sections, triangles, deformed, batch, batched, poses, shadowOnly, solid });
     if (
       !inspector &&
       !effect &&
       !batch &&
       !batched &&
+      !poses &&
       !split &&
       !Array.isArray(o.material) &&
       !(o instanceof THREE.SkinnedMesh) &&
@@ -1433,6 +1472,7 @@ export class SceneDraws {
         solid,
         batch: particle,
         batched,
+        poses,
       } = draw;
       // Filter just the shadow bit. A camera-visible mesh can still be hit
       // by AO and reflection rays when a light excludes its layer.
@@ -1481,9 +1521,10 @@ export class SceneDraws {
         ? view.projection.instances(o, count) : undefined;
       const array = Array.isArray(o.material);
       const first = parts[0];
+      if (poses) poses.prepareSubmit(renderer, this.geometry, hits, first, mask, this.frame);
       const seen = this.input.visible;
       let emitter: ReturnType<ReflectionEmitters["prepare"]>, glow = 0;
-      if (emitters && (met & 4) && parts.length === 1 && !deformed && first.hit) {
+      if (emitters && (met & 4) && parts.length === 1 && !deformed && !poses && first.hit) {
         const { values, info } = first.hit;
         // Spend directional samples on HDR sources. Ordinary surface
         // colours and weak self-lighting keep the same sample pattern
@@ -1517,7 +1558,7 @@ export class SceneDraws {
       const pv = deforming && !placed && this.input.distantRefits
         ? this.pose(o, geometry, latest, camera, this.input.distantRefits) : latest;
       // A camera ray goes through a figure whose traced pose is an old one. It hides other surfaces than the drawn one.
-      const kind = seen?.kind(o, first.material, geometry, camera, !!solid && pv === latest, !array && !placed && owner === o,
+      const kind = seen?.kind(o, first.material, geometry, camera, !!solid && !poses && pv === latest, !array && !placed && owner === o,
         faces === BACK) ?? 0;
       const iv = idx?.usage === THREE.DynamicDrawUsage ? this.frame : (idx?.version ?? 0);
       // A rigid object already moving in the previous frame has its last
@@ -1572,7 +1613,8 @@ export class SceneDraws {
               history,
               sections,
               tracks,
-              batched?.reshaped
+              batched?.reshaped || !!poses,
+              poses?.matrices
             )
           : undefined;
       if (native) {
@@ -1581,12 +1623,13 @@ export class SceneDraws {
         // Rust already has these transforms and slot IDs. Hit surfaces and
         // motion still use the same dirty stream as individual submission.
         const direct = batch.rayHighest !== undefined;
-        const surface =
-          first.hit && parts.length === 1
+        const surface = poses
+          ? poses.anySurface
+          : first.hit && parts.length === 1
             ? hits.surface(first.hit, first.start / 3, first.decal, first.side, first.layer)
             : undefined;
-        const sameSurface = surface && batch.sameSurface(surface) && !(history?.recolored && reuse);
-        const copies: Copies = { o, parts, batch, surface, sameSurface: !!sameSurface, tint, tracks, emitter, reuse, batched };
+        const sameSurface = (poses ? poses.sameSurface : !!surface && batch.sameSurface(surface)) && !(history?.recolored && reuse);
+        const copies: Copies = { o, parts, batch, surface, sameSurface: !!sameSurface, tint, tracks, emitter, reuse, batched, poses };
         let cursor = 0;
         for (let k = 0; k < dirty; k++) {
           const off = k * WORLD_SYNC_STRIDE;
@@ -1612,7 +1655,7 @@ export class SceneDraws {
             } else if (history) {
               motion!.addPrecomputed(
                 o, history, i, native.world, outF32, off + 2, outF32, off + 14, moved, colorChanged, geometry,
-                undefined, batched?.motion(i, deformed?.historyRevision)
+                undefined, batched?.motion(i, deformed?.historyRevision) ?? poses?.motion(i)
               );
             }
           } else if (tracks) {
@@ -1620,19 +1663,20 @@ export class SceneDraws {
           } else if (history) motion!.retain(history, i);
           if (transformChanged && !direct) {
             const shape = batched?.shapes[i];
+            const pose = poses?.poseOf(i);
             slot = rays.addRowMajor!(
               base + i,
-              positions!,
-              p.count,
-              deformed ? pv : shape?.positions ?? pv,
-              indices,
-              idx?.count ?? 0,
-              idx?.array.BYTES_PER_ELEMENT ?? 0,
-              shape?.indices ?? iv,
+              pose ? pose.positions! : positions!,
+              pose ? pose.posAttr.count : p.count,
+              pose ? pose.pv : deformed ? pv : shape?.positions ?? pv,
+              pose ? pose.indices : indices,
+              pose ? (pose.idxAttr?.count ?? 0) : (idx?.count ?? 0),
+              pose ? (pose.idxAttr?.array.BYTES_PER_ELEMENT ?? 0) : (idx?.array.BYTES_PER_ELEMENT ?? 0),
+              pose ? pose.iv : (shape?.indices ?? iv),
               met,
               outF32,
               off + 2,
-              shape ? shape.sections : sections,
+              pose ? pose.sections : (shape ? shape.sections : sections),
               deforming
             );
             batch.setSlot(i, slot);
@@ -1658,13 +1702,13 @@ export class SceneDraws {
         if (rayIds) for (let i = 0; i < count; i++) rayIds[i] = slots[i] + 1;
         if (seen) for (let i = 0; i < count; i++) seen.occupy(slots[i], kind);
         if (glow) emitters!.placeObjects(batched!, geometry, glow, slots);
-        stats.triangles += batched ? batched.triangles : triangles * (stats.instances - start);
+        stats.triangles += batched ? batched.triangles : poses ? poses.submittedTriangles(slots, count) : triangles * (stats.instances - start);
         continue;
       }
       const batch =
         !moving && !deformed && owner === o && o.count === count &&
         (positions ? rays.retain : history && !instances?.morphTexture)
-          ? this.instances.begin(o, this.frame, geometry, positions, indices, met, history, sections, tracks)
+          ? this.instances.begin(o, this.frame, geometry, positions, indices, met, history, sections, tracks, poses?.matrices)
           : undefined;
       if (batch?.steady && !positions && !tracks) {
         const runs = batch.runs();
@@ -1728,15 +1772,18 @@ export class SceneDraws {
         }
         continue;
       }
-      const surface = first.hit && parts.length === 1
-        ? hits.surface(first.hit, first.start / 3, first.decal, first.side, first.layer)
-        : undefined;
+      const surface = poses
+        ? poses.anySurface
+        : first.hit && parts.length === 1
+          ? hits.surface(first.hit, first.start / 3, first.decal, first.side, first.layer)
+          : undefined;
       // Compare the shared surface before applying a per-instance tint.
       // Group rows, unlike ordinary hit rows, are packed in traversal order.
-      const sameSurface = surface && batch?.sameSurface(surface) && !(history?.recolored && reuse);
+      const sameSurface = (poses ? poses.sameSurface : !!(surface && batch?.sameSurface(surface))) && !(history?.recolored && reuse);
       // Short pools cost less to visit directly than to scan for runs.
       const runs = count >= 32 && !tracks && (!first.hit || sameSurface) && rays.retainRange
         ? batch?.slots : undefined;
+      let poseTriangles = 0;
       for (let i = 0; i < count; i++) {
         let slot = batch ? batch.slots[i] : CHANGED;
         const retained = slot !== CHANGED;
@@ -1762,6 +1809,7 @@ export class SceneDraws {
             if (emitter) emitters!.retainRange(emitter, o, runs, i, end);
             if (history) motion!.retainRange(history, i, end);
             if (first.hit) hits.retain(highest);
+            if (poses) for (let j = i; j < end; j++) poseTriangles += poses.poseOf(j)?.triangles ?? 0;
             stats.reusedInstances += end - i;
             stats.instances += end - i;
             i = end - 1;
@@ -1775,7 +1823,8 @@ export class SceneDraws {
           stats.reusedInstances++;
         } else {
           if (instances) {
-            instances.getMatrixAt(i, local);
+            if (poses) local.fromArray(poses.matrices.array, i * 16);
+            else instances.getMatrixAt(i, local);
             matrix.multiplyMatrices(o.matrixWorld, local);
           }
           const world = instances ? matrix : o.matrixWorld;
@@ -1787,24 +1836,25 @@ export class SceneDraws {
           if (tracks) {
             for (const [material, track] of tracks)
               motion!.add(o, track, i, world, geometry, material, deformed?.historyRevision);
-          } else if (history) motion!.add(o, history, i, world, geometry, undefined, deformed?.historyRevision, batched?.motion(i, deformed?.historyRevision));
+          } else if (history) motion!.add(o, history, i, world, poses?.geometryOf(i) ?? geometry, undefined, deformed?.historyRevision, batched?.motion(i, deformed?.historyRevision) ?? poses?.motion(i));
           if (!positions) {
             if (batch) batch.slots[i] = 0;
             continue;
           }
           const shape = batched?.shapes[i];
+          const poseEntry = poses?.poseOf(i);
           slot = rays.add(
             base + i,
-            positions,
-            p.count,
-            deformed ? pv : shape?.positions ?? pv,
-            indices,
-            idx?.count ?? 0,
-            idx?.array.BYTES_PER_ELEMENT ?? 0,
-            shape?.indices ?? iv,
+            poseEntry ? poseEntry.positions! : positions,
+            poseEntry ? poseEntry.posAttr.count : p.count,
+            poseEntry ? poseEntry.pv : deformed ? pv : shape?.positions ?? pv,
+            poseEntry ? poseEntry.indices : indices,
+            poseEntry ? (poseEntry.idxAttr?.count ?? 0) : (idx?.count ?? 0),
+            poseEntry ? (poseEntry.idxAttr?.array.BYTES_PER_ELEMENT ?? 0) : (idx?.array.BYTES_PER_ELEMENT ?? 0),
+            poseEntry ? poseEntry.iv : (shape?.indices ?? iv),
             met,
             world.elements,
-            shape ? shape.sections : sections,
+            poseEntry ? poseEntry.sections : (shape ? shape.sections : sections),
             deforming
           );
           if (batch) batch.slots[i] = slot;
@@ -1821,12 +1871,13 @@ export class SceneDraws {
               hits.add(data, slot, tint ?? undefined, i, reuse ? part.history?.instances[i]?.id : undefined, true);
             }
           } else if (retained && sameSurface) hits.retain(slot);
-          else hits.add(batched ? surfaceOf(hits, { parts, batched }, i) : surface, slot, tint ?? undefined, i, reuse ? history?.instances[i]?.id : undefined);
+          else hits.add(batched || poses ? surfaceOf(hits, { parts, batched, poses }, i) : surface, slot, tint ?? undefined, i, reuse ? history?.instances[i]?.id : undefined);
         }
+        if (poses) poseTriangles += poses.poseOf(i)?.triangles ?? 0;
         stats.instances++;
       }
       if (glow && batch) emitters!.placeObjects(batched!, geometry, glow, batch.slots);
-      stats.triangles += batched ? batched.triangles : triangles * (stats.instances - start);
+      stats.triangles += batched ? batched.triangles : poses ? poseTriangles : triangles * (stats.instances - start);
     }
     for (const set of particles.sets.arrange(this.input.device)) this.addParticles(view, set);
     this.traced.clear();
@@ -1992,6 +2043,7 @@ export class SceneDraws {
     this.instances.clear();
     this.regrouped.clear();
     this.opaqueCache = new WeakMap();
+    this.posePalettes = new WeakMap();
     this.shapes = new WeakMap();
     this.shapeRows = new WeakMap();
     this.lastBuild = -1;
