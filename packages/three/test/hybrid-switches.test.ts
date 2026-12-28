@@ -50,11 +50,6 @@ function host(options: HybridOptions, settings: Settings) {
     return texture;
   };
   const encoder = {
-    beginRenderPass({ label = "raster", colorAttachments }: GPURenderPassDescriptor) {
-      const pass = this.beginComputePass({ label });
-      for (const target of colorAttachments) write((target!.view as unknown as { texture: Resource }).texture, label);
-      return { ...pass, draw: (corners: number) => pass.dispatchWorkgroups(corners) };
-    },
     beginComputePass({ label } = { label: "resize" }) {
       let program: { name: string; bindings: Map<number, string>; layout: GPUBindGroupLayoutEntry[] }, entries: any[];
       const run = (threads: string) => {
@@ -79,13 +74,16 @@ function host(options: HybridOptions, settings: Settings) {
         end() {},
       };
     },
+    beginRenderPass({ label, colorAttachments }: any) {
+      const { dispatchWorkgroups, ...pass } = this.beginComputePass({ label });
+      return { ...pass, draw(corners: number) { dispatchWorkgroups(corners); for (const { view } of colorAttachments) write(view.texture, label); } };
+    },
     copyTextureToTexture: (a: { texture: Resource }, b: { texture: Resource }) => copy(a.texture, b.texture),
     copyBufferToBuffer: (a: Resource, _: number, b: Resource) => copy(a, b),
     clearBuffer(buffer: Resource, at = 0, size?: number) { commands.push(`clear ${buffer.kind}: ${at}, ${size ?? "all"}`); write(buffer, "clear"); },
     finish: () => ({}),
   };
-  const createRenderPipeline = ({ layout, fragment }: any) => createComputePipeline({ layout, compute: fragment });
-  const createComputePipeline = ({ layout, compute: { module: { code }, entryPoint } }: any): object => ({
+  const createPipeline = (layout: unknown, { module: { code }, entryPoint }: any) => ({
     name: `${entryPoint} in ${createHash("sha1").update(code).digest("hex").slice(0, 8)}`, layout, getBindGroupLayout: () => ({}),
     bindings: new Map(Array.from<string[]>(code.matchAll(/@binding\((\d+)\) var(?:<[^>]*>)? (\w+)/g)).map(([, number, name]) => [Number(number), name])),
   });
@@ -104,7 +102,8 @@ function host(options: HybridOptions, settings: Settings) {
         if (buffer.kind === "view") ViewParams.bytes(params).set(data);
       },
     },
-    createTexture, createComputePipeline, createRenderPipeline, createCommandEncoder: () => encoder, createSampler: () => ({}), createShaderModule: (module: object) => module,
+    createTexture, createComputePipeline: ({ layout, compute }: any) => createPipeline(layout, compute),
+    createRenderPipeline: ({ layout, fragment }: any) => createPipeline(layout, fragment), createCommandEncoder: () => encoder, createSampler: () => ({}), createShaderModule: (module: object) => module,
     createBuffer: ({ label = "buffer", size }: GPUBufferDescriptor) => ({ kind: size === ViewParams.size ? "view" : label, size, destroy() {} }),
     createBindGroupLayout: ({ entries }: any) => entries, createPipelineLayout: ({ bindGroupLayouts }: any) => bindGroupLayouts.flat(), createBindGroup: ({ entries }: any) => entries,
     createRayScene: () => ({
