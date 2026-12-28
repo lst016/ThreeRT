@@ -2,7 +2,7 @@
 // types, tangent normals and BSDF math come from the native GPU library.
 import * as THREE from "three/webgpu";
 import { SkyMap } from "../lights/environment.ts";
-import { compileNodeMaterial, type TSLMaterial } from "../../tsl.ts";
+import { compileNodeMaterial, LATE_DISCARD, type TSLMaterial } from "../../tsl.ts";
 import { directLighting, hitModel, modelMap, modelMapNames, modelProperties, type HitModel } from "../materials/models.ts";
 import type { NodeMaterialFrame } from "../../types.ts";
 import { reflectionWGSL } from "./reflections.ts";
@@ -207,6 +207,8 @@ export class BounceMaterials {
   /** The same with the shading of what it hits. Shadows and occlusion alone have none. */
   paths?: (use: PathUse, queued?: boolean) => string;
   shaderKey = "";
+  /** Rays that miss everything meet an environment. */
+  seesSky = false;
   // Rays read the radiance cache and fill it.
   sharesRadiance = false;
   private program = "";
@@ -290,6 +292,7 @@ export class BounceMaterials {
     } else params.environment = !this.visibilityOnly && env && ((env as THREE.CubeTexture).isCubeTexture ||
       env.mapping === THREE.EquirectangularReflectionMapping ||
       env.mapping === THREE.EquirectangularRefractionMapping) ? this.textures.add(env) : 0;
+    this.seesSky = params.environment !== 0;
     params.environmentIntensity = scene.environmentIntensity;
     params.time = time;
     const { elements } = this.rotation.makeRotationFromEuler(scene.environmentRotation).transpose();
@@ -463,6 +466,14 @@ export class BounceMaterials {
     return entry;
   }
 
+  /** Whether a slot of a material beside those of its coverage may leave out pixels. What an `outputNode` does is only
+   * known if a hit can run it. */
+  discardsLate(mat: Surface) {
+    const programs = this.cache.get(mat)?.entries ?? [];
+    return programs.some(({ result }) => result?.dropped.some(d => d.needs.includes(LATE_DISCARD))) ||
+      (!!mat.outputNode && !programs.some(({ result }) => result?.used.includes("outputNode")));
+  }
+
   private findProgram(mat: Surface, geometry: THREE.BufferGeometry, count: number, object?: THREE.Object3D) {
     let variants = this.cache.get(mat);
     if (!variants || variants.version !== mat.version || variants.displacement !== mat.displacementMap) {
@@ -557,7 +568,6 @@ export class BounceMaterials {
     record.values = values;
     record.info = info;
     record.normal = record.copies = record.extra = record.attr = undefined;
-    record.shadowReceiver = false;
     return record;
   }
 
@@ -696,9 +706,10 @@ export class BounceMaterials {
         row[12] = -Math.max(0,this.textures.add(mat.map));
       }
     }
+    if (fn?.ownColor) row.fill(1, unlit ? 4 : 0, unlit ? 7 : 3);
     if (customBlend !== undefined) row[18] = customBlend;
     row[23] = spatial;
-    if (fn && (coverage || particles)) row[23] |= 1;
+    if (fn && (coverage || particles || (fn.ownColor && (mat.transparent || customBlend !== undefined)))) row[23] |= 1;
     if (fn?.used.includes("maskShadowNode")) row[23] |= 8;
     if (fn?.used.includes("castShadowNode")) {
       row[23] |= 32;
@@ -762,6 +773,7 @@ export class BounceMaterials {
     const info = this.material(mat, geometry, object, particles, section?.program);
     const tangentChannel = (mat.normalMap ?? mat.bumpMap ?? mat.clearcoatNormalMap ?? mat.anisotropyMap)?.channel;
     const { values, uv, uvMask, fn } = info, record = this.allocRecord(info);
+    record.shadowReceiver = object.receiveShadow;
     if (particles) {
       this.particles = true;
       const normal = this.normals.particles(geometry,particles.count*particles.stride);
@@ -800,7 +812,6 @@ export class BounceMaterials {
       if (!layer) this.solidCoverage = true;
     }
     const tint = material.vertexColors || values[11] < 0 || values[11] > 1;
-    record.shadowReceiver = info.model === "shadow" && object.receiveShadow;
     if (!this.visibilityOnly || clipped || mat.wireframe) record.normal = this.normals.add(geometry,copies);
     if (uv || tint || mat.wireframe) record.attr = this.corners.add(corners, uv, tint, tangentChannel, !!mat.wireframe,copies,colorMorph && material.vertexColors);
     return record;
@@ -1024,7 +1035,7 @@ export class BounceMaterials {
     const { textures, corners, attributes } = this;
     // Texture allocation also runs when probing a node that can still fail.
     // An inferred pipeline layout only binds 3D views for reachable programs.
-    if (textures.volumes && !this.functions.usesFields(this.visibilityOnly ? this.coverageSlots : undefined)) {
+    if (textures.own.length && !this.functions.usesFields(this.visibilityOnly ? this.coverageSlots : undefined)) {
       textures.discardFields();
     }
     const mediumLayout = Math.min(2,this.media.count);
@@ -1034,7 +1045,7 @@ export class BounceMaterials {
       // With the radiance cache most rays need no shading, and the others would hold them up. Without it every hit is
       // shaded, which only pays off apart if the materials have programs.
       this.materialBinning = chooseBinning(this.sharesRadiance || this.functions.size > 0);
-    let layout = `${this.lightWriter.finiteLightSpecular},${this.materialBinning},${diffuseBounces},${reflected},${this.sharesRadiance},${textures.bindings},${!!textures.packed},${textures.cubes},${textures.volumeLevels.join("/")},${!!corners.bytes},${groups},${this.candidates},${this.decals},${this.layers},${this.tintedShadows},${this.physicalFlags},${this.mapFlags},${!!attributes.bytes},${this.channels},${this.particles},${this.soft},${this.soft && this.solidCandidates},${this.media.fog},${mediumLayout},vol`;
+    let layout = `${this.lightWriter.finiteLightSpecular},${this.materialBinning},${diffuseBounces},${reflected},${this.sharesRadiance},${textures.bindings},${!!textures.packed},${textures.cubes},${textures.own.map(({ type, levels }) => type === "texture_3d<f32>" ? levels : type + levels).join("/")},${!!corners.bytes},${groups},${this.candidates},${this.decals},${this.layers},${this.tintedShadows},${this.physicalFlags},${this.mapFlags},${!!attributes.bytes},${this.channels},${this.particles},${this.soft},${this.soft && this.solidCandidates},${this.media.fog},${mediumLayout},vol`;
     if (this.volumeSlots.size === 1) {
       for (const s of this.volumeSlots) layout += "," + s;
     } else if (this.volumeSlots.size > 1) {
@@ -1063,11 +1074,11 @@ export class BounceMaterials {
     this.dispatch = new SurfaceDispatch(layout, this.functions, this.coverageSlots);
     const { functions, physicalFlags } = this;
     // Programs ask by themselves what a pixel covers of uv1 to uv3. (Some may belong to meshes out of view.)
-    const sides = this.channels || Array.from(functions.programs).some(fn =>
-      [fn.code, fn.helpers, fn.afterLighting].some(text => text?.includes("attributePixel(")));
-    const tables = tablesWGSL(textures.bindings, !!textures.packed, textures.cubes, textures.volumeLevels, !!corners.bytes, groups, !!attributes.bytes, this.channels, sides, this.fades);
+    const code = Array.from(functions.programs).flatMap(fn => [fn.code, fn.helpers, fn.afterLighting, fn.directLighting]).join("\n");
+    const sides = this.channels || code.includes("attributePixel("), tints = /\brayTint\b/.test(code);
+    const tables = tablesWGSL(code, textures.bindings, !!textures.packed, textures.cubes, textures.own, !!corners.bytes, groups, !!attributes.bytes, this.channels, sides, this.fades);
     const inputs = (programs: { helpers: string }[]) => storageWGSL(this.storage.length) + inputsWGSL(
-      programs.map(fn => fn.helpers).join("\n"), !!corners.bytes, physicalFlags, !!attributes.bytes, this.particles, this.mapFlags, this.fades, this.channels, sides);
+      programs.map(fn => fn.helpers).join("\n"), !!corners.bytes, physicalFlags, !!attributes.bytes, this.particles, this.mapFlags, this.fades, this.channels, sides, tints);
     const masked = Array.from(functions.programs).filter(fn => this.coverageSlots.has(fn.slot));
     const custom = this.coverageSlots.size > 0;
     // Tinted shadows consume RGB too. The visibility-only entry has no
