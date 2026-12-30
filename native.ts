@@ -1,0 +1,44 @@
+import * as T from "three/webgpu";
+import { createHybridPass } from "@threert/three/hybrid";
+import { addAll, look, stage } from "./look.ts";
+declare const __threertGpuCanvas: HTMLCanvasElement;
+declare const __OUT__: string;
+declare const __native: { sys: { exit(code: number): void; shot(path: string): void } };
+const next = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+async function main() {
+  const renderer = new T.WebGPURenderer({ canvas: __threertGpuCanvas, antialias: false });
+  renderer.setSize(innerWidth, innerHeight, false);
+  await renderer.init();
+  renderer.toneMapping = T.ACESFilmicToneMapping;
+  const scene = new T.Scene(), camera = new T.PerspectiveCamera(32, innerWidth / innerHeight, 0.1, 100);
+  scene.background = new T.Color(0x14171c);
+  scene.add(new T.HemisphereLight(0xbcd0ff, 0x302820, 1.2));
+  stage(scene).castShadow = true;
+  look(camera, true);
+  const pass = createHybridPass(renderer, {}), device = (renderer.backend as any).device, create = device.createShaderModule.bind(device);
+  let code = 0, modules = 0;
+  device.createShaderModule = (d: any) => { code += d.code.length; modules++; return create(d); };
+  const frames: number[][] = [];
+  const frame = async () => {
+    await next();
+    const from = performance.now();
+    pass.render(scene, camera);
+    frames.push([+(performance.now() - from).toFixed(3), +pass.stats.earlyMs.toFixed(3), pass.stats.earlyDraws]);
+  };
+  for (let i = 0; i < 60; i++) await frame();
+  const quiet = frames.slice(-20).map(f => f[0]).sort((a, b) => a - b)[10];
+  frames.length = code = modules = 0;
+  addAll(scene);
+  for (let i = 0; i < 150; i++) await frame();
+  const before = modules;
+  look(camera, false);
+  await frame();
+  const turn = frames.at(-1)![0], late = modules - before;
+  pass.resetHistory();
+  for (let i = 0; i < 60; i++) await frame();
+  __native.sys.shot(__OUT__ + ".png");
+  await next();
+  console.log("BENCH " + JSON.stringify({ active: pass.stats.active, quiet, turn, late, modules, code, frames }));
+  __native.sys.exit(0);
+}
+main().catch(e => { console.error(String(e?.stack ?? e)); __native.sys.exit(1); });
