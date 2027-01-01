@@ -96,6 +96,8 @@ function cameraFold(n:number) {
   const ids = Array.from({length:n},(_,k)=>k);
   const fold = wgslFn(/* wgsl */ `
 fn foldMedia${n}(pathLength: f32, ${ids.map(k=>`s${k}: vec2f, c${k}: vec4f`).join(", ")}) -> vec4f {
+  // Most of a picture has none of them on the way.
+  if (${ids.map(k=>`(s${k}.y <= s${k}.x || c${k}.w == 0.0)`).join(" && ")}) { return vec4f(0,0,0,1); }
   const count = ${n}u;
   let spans = array<vec2f,${n}>(${ids.map(k=>"s"+k).join(",")});
   let sources = array<vec4f,${n}>(${ids.map(k=>"c"+k).join(",")});
