@@ -141,6 +141,11 @@ export class VisibilityPass {
     if (this.reconstruction) this.reconstruction.budget.reserved = milliseconds;
   }
 
+  /** See HybridRenderer.translateMaterials. */
+  translateMaterials(object: THREE.Object3D) {
+    this.hits.translate(object);
+  }
+
   setViewScale(share: number | null) {
     this.reconstruction?.budget.hold(share);
   }

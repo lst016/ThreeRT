@@ -17,7 +17,7 @@ import {
   moreAt, MoreParameters, MoreResources, particleAt, particleFlags, particleStrideShift, shadowPrograms, volumeAt,
 } from "./materials/layout.ts";
 import { coverageWGSL, type ShadowTint } from "../passes/hits/alpha.ts";
-import { transmits, nodeCoverage, cutout as hasCutout, type BlendLayer } from "../scene/sections.ts";
+import { hasSurfaceGraph, hitMaterial, transmits, nodeCoverage, cutout as hasCutout, type BlendLayer } from "../scene/sections.ts";
 import { problem, type HybridDraw, type HybridInspector, type HybridIssue } from "./diagnostics.ts";
 import { physicalCoordinates, physicalMaps, physicalProperties, spectral, storeVec3 } from "./materials/physical.ts";
 import { HitAttributes, drawInstances, resolver, inputShape, hasTrait, type Dependency, type MeshTrait, type MeshTraits } from "../scene/attributes.ts";
@@ -452,6 +452,17 @@ export class BounceMaterials {
     if (opacity && inputShape(geometry,count,opacity.channel ? "uv"+opacity.channel : "uv") !== 2) return "alpha-uv";
     if (base && ((base as THREE.CubeTexture).isCubeTexture || !this.textures.add(base))) return "alpha-map";
     if (opacity && ((opacity as THREE.CubeTexture).isCubeTexture || !this.textures.add(opacity))) return "alpha-alphaMap";
+  }
+
+  /** The programs of a mesh ahead of its first picture. The gathering finds them here. */
+  translate(object: THREE.Object3D) {
+    const { material, geometry } = object as THREE.Mesh;
+    if (!material || !geometry) return;
+    const copies = Math.max(1, drawInstances(object as THREE.Mesh));
+    for (const shown of Array.isArray(material) ? material : [material]) {
+      const traced = shown && hitMaterial(shown) as Surface;
+      if (traced && hasSurfaceGraph(traced)) this.compileMaterial(traced, geometry, copies, object);
+    }
   }
 
   compileMaterial(mat: Surface, geometry: THREE.BufferGeometry, count: number, object?: THREE.Object3D) {

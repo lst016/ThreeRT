@@ -384,6 +384,13 @@ export class HybridRenderer extends THREE.WebGPURenderer {
     this.pass?.reserveGpuTime(milliseconds);
   }
 
+  /** Translates the node materials of one mesh for the rays, without its children and before a picture shows it. The first
+   * picture with a material does that otherwise, and a scene that appears at once makes it wait for all of them. A page
+   * that is loading can spread the work. */
+  translateMaterials(object: THREE.Object3D) {
+    this.ensurePass()?.translateMaterials(object);
+  }
+
   /** Draws the view at a share of its finest scale (1 is `renderScale`), whatever targetFps would do. Null gives it back. */
   setViewScale(share: number | null) {
     this.ensurePass()?.setViewScale(share);
@@ -540,6 +547,11 @@ export function createHybridPass(renderer: THREE.WebGPURenderer, options: Hybrid
       gpuTime(milliseconds);
       set.reserved = milliseconds;
       pass?.reserveGpuTime(milliseconds);
+    },
+    /** The node materials of one mesh, before a picture shows it. */
+    translateMaterials(object: THREE.Object3D) {
+      if (disposed) throw new Error("Hybrid pass has been disposed");
+      pass?.translateMaterials(object);
     },
     /** The view at a share of its finest scale instead of what targetFps finds, or null for that again. */
     setViewScale(share: number | null) {

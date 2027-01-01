@@ -11,6 +11,7 @@ import {
   blendLayer,
   drawSections,
   geometryIssue,
+  hasSurfaceGraph,
   hitMaterial,
   materialIssue,
   ownVertices,
@@ -151,7 +152,7 @@ export class SectionSelection {
     // once per layout before choosing opaque versus candidate sections.
     const placed = m.positionNode || m.vertexNode;
     const surface =
-      !batch && !issue && (placed || m.colorNode || m.opacityNode || m.fragmentNode || m.alphaTestNode)
+      !batch && !issue && hasSurfaceGraph(m)
         ? hits.compileMaterial(m, o.geometry, copies, o)
         : undefined;
     const program = placed ? surface : undefined;

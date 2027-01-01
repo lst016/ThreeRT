@@ -60,6 +60,27 @@ test("revisions revalidate a declarative surface once and keep the live uniform 
   assert.ok(changed.fn?.params(frame).includes(0.125));
 });
 
+test("a mesh that is translated ahead gives the first picture its programs", () => {
+  const hits = table();
+  const geometry = new T.PlaneGeometry();
+  const graph = Object.assign(new T.MeshPhysicalNodeMaterial(), { colorNode: vec3(uv(), 0) });
+  const heavy = Object.assign(new T.MeshPhysicalNodeMaterial(), { colorNode: vec3(uv().mul(3), 0) });
+  heavy.userData.threeRTHitMaterial = graph;
+  const compiled: T.Material[] = [];
+  const compile = hits.compileMaterial.bind(hits);
+  hits.compileMaterial = (m, ...rest) => (compiled.push(m), compile(m, ...rest));
+  // Plain materials have no program, a hit material stands for the drawn one, and a hidden copy counts as one.
+  hits.translate(new T.Mesh(geometry, [new T.MeshStandardMaterial(), graph, heavy]));
+  hits.translate(new T.Group());
+  const copies = new T.InstancedMesh(geometry, graph, 4);
+  copies.count = 0;
+  hits.translate(copies);
+  assert.deepEqual(compiled, [graph, graph, graph]);
+  const first = compile(graph, geometry, 1);
+  assert.ok(first.fn);
+  assert.equal(compile(graph, geometry, 4), first);
+});
+
 test("in-place TSL edits, texture bindings and coverage changes invalidate hit programs", () => {
   const hits = table();
   const m = new T.MeshPhysicalNodeMaterial();

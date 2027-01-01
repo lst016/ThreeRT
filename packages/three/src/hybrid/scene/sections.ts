@@ -207,6 +207,12 @@ export function hitMaterial(material: THREE.Material): THREE.Material {
   return hit?.isMaterial ? hit : material;
 }
 
+/** The surface is a graph of its own, which the rays read from a program made of it. */
+export function hasSurfaceGraph(material: THREE.Material) {
+  const m = material as Surface;
+  return !!(m.positionNode || m.vertexNode || m.colorNode || m.opacityNode || m.fragmentNode || m.alphaTestNode);
+}
+
 export function rayCutout(material: THREE.Material) {
   const m = material as Surface;
   return cutout(material) || !!(m.maskShadowNode || m.castShadowNode);
