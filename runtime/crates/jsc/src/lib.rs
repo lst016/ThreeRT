@@ -185,11 +185,25 @@ pub fn chores(c: Ctx) {
 const LONG_RUNS: [(&str, &str); 2] =
     [("JSC_thresholdForOptimizeAfterLongWarmUp", "134217728"), ("JSC_thresholdForFTLOptimizeAfterWarmUp", "16000")];
 
+/// Keeps JavaScriptCore on a desktop from collecting between frames. [`chores`] turns its run loop, and that also runs the
+/// timers with which the engine collects while a page seems to rest. A game never rests: in a battle they stopped a frame for
+/// 12 to 25 ms every few seconds. Without them the engine still collects when a page has allocated enough
+/// (`JSC_gcMaxHeapSize`), and [`chores`] still gives back what that found dead. The shares of the time that the timers may
+/// take cannot be zero, for the engine divides by them.
+#[cfg(all(any(windows, target_os = "macos"), feature = "jsc", not(feature = "v8")))]
+const NO_TIMERS: &[(&str, &str)] = &[
+    ("JSC_collectionTimerMaxPercentCPU", "0.000001"),
+    ("JSC_percentCPUPerMBForEdenTimer", "0.0000001"),
+    ("JSC_percentCPUPerMBForFullTimer", "0.0000001"),
+];
+#[cfg(all(not(any(windows, target_os = "macos")), feature = "jsc", not(feature = "v8")))]
+const NO_TIMERS: &[(&str, &str)] = &[];
+
 /// Tunes the engine for long runs. Call it first in `main`: the engine reads its settings once, before the first context, and
 /// no other thread may read the environment meanwhile. A setting already in the environment stays.
 pub fn tune_for_long_runs() {
     #[cfg(all(feature = "jsc", not(feature = "v8")))]
-    for (name, value) in LONG_RUNS {
+    for &(name, value) in LONG_RUNS.iter().chain(NO_TIMERS) {
         if std::env::var_os(name).is_some() {
             continue;
         }
