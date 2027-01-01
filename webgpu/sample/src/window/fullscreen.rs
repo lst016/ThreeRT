@@ -1,4 +1,6 @@
 //! The window fills the screen while the page shows an element so (runtime/dom/fullscreen.ts), and Escape ends that.
+use super::page::DisplayModeRequest;
+use super::placement;
 use super::Preview;
 use std::time::{Duration, Instant};
 use winit::dpi::PhysicalSize;
@@ -12,6 +14,7 @@ const SETTLE: Duration = Duration::from_secs(1);
 #[derive(Default)]
 pub(super) struct Screen {
     pub(super) active: bool,
+    pub(super) exclusive: bool,
     /// Since when the window is on its way, and from which size. None: it is there already.
     settling: Option<(Option<PhysicalSize<u32>>, Instant)>,
     escape_down: Option<Instant>,
@@ -33,22 +36,86 @@ impl Preview<'_> {
         self.config.as_ref().map_or_else(Default::default, |c| PhysicalSize::new(c.width, c.height))
     }
 
+    pub(super) fn sync_display_info(&self) {
+        let Some(window) = &self.window else { return };
+        let mode = if !self.screen.active {
+            "windowed"
+        } else if self.screen.exclusive {
+            "fullscreen"
+        } else {
+            "borderless"
+        };
+        *self.page.display_info.borrow_mut() = placement::display_info_json(window, self.viewport.scale, mode);
+    }
+
     fn set_fullscreen(&mut self, on: bool) {
         let Some(window) = &self.window else { return };
-        if on != self.screen.active {
+        if on != self.screen.active || (on && self.screen.exclusive) {
             window.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
             self.screen.active = on;
+            self.screen.exclusive = false;
             self.screen.settling = Some((Some(self.surface_size()), Instant::now()));
         }
+        self.sync_display_info();
         self.tell_fullscreen("fullscreenChanged");
         if self.screen.settling.is_none() {
             self.tell_fullscreen("fullscreenSettled");
         }
     }
 
+    fn set_display_mode(&mut self, mode: DisplayModeRequest) {
+        match mode {
+            DisplayModeRequest::Windowed => self.set_fullscreen(false),
+            DisplayModeRequest::Borderless => self.set_fullscreen(true),
+            DisplayModeRequest::Exclusive => {
+                let Some(window) = &self.window else { return };
+                let best = window.current_monitor().and_then(|monitor| {
+                    let target = monitor.size();
+                    monitor
+                        .video_modes()
+                        .filter(|vm| vm.size() == target)
+                        .max_by_key(|vm| vm.refresh_rate_millihertz())
+                        .or_else(|| {
+                            monitor.video_modes().max_by_key(|vm| {
+                                let s = vm.size();
+                                (u64::from(s.width) * u64::from(s.height), vm.refresh_rate_millihertz())
+                            })
+                        })
+                });
+                let variant = match best {
+                    Some(video_mode) => {
+                        self.screen.exclusive = true;
+                        Fullscreen::Exclusive(video_mode)
+                    }
+                    None => {
+                        self.screen.exclusive = false;
+                        Fullscreen::Borderless(None)
+                    }
+                };
+                window.set_fullscreen(Some(variant));
+                self.screen.active = true;
+                self.screen.settling = Some((Some(self.surface_size()), Instant::now()));
+                self.sync_display_info();
+                self.tell_fullscreen("fullscreenChanged");
+            }
+        }
+    }
+
     pub(super) fn sync_fullscreen(&mut self) {
+        if let Some(mode) = self.page.display_mode.take() {
+            self.set_display_mode(mode);
+        }
         if let Some(on) = self.page.fullscreen.take() {
             self.set_fullscreen(on);
+        }
+        if let Some((w, h)) = self.page.window_size.take() {
+            if self.screen.active {
+                self.set_fullscreen(false);
+            }
+            if let Some(window) = &self.window {
+                placement::resize_and_center(window, PhysicalSize::new(w, h));
+            }
+            self.sync_display_info();
         }
         if self.screen.escape_down.is_some_and(|at| at.elapsed() >= HOLD) {
             self.screen.escape_down = None;
@@ -60,7 +127,9 @@ impl Preview<'_> {
             // The player can also leave by the system's own control, which says so once the window has its size.
             if self.screen.active && window.fullscreen().is_none() {
                 self.screen.active = false;
+                self.screen.exclusive = false;
                 self.screen.settling = Some((None, Instant::now()));
+                self.sync_display_info();
                 self.tell_fullscreen("fullscreenChanged");
             }
             return;

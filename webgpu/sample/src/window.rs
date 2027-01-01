@@ -737,6 +737,7 @@ impl Preview<'_> {
             let (width, height) = viewport.logical();
             self.window_event_js("resize", &[width, height, viewport.scale]);
         }
+        self.sync_display_info();
         Ok(())
     }
 
@@ -855,6 +856,7 @@ impl Preview<'_> {
             window.set_visible(true);
         }
         self.window = Some(window);
+        self.sync_display_info();
         self.surface = Some(Rc::new(surface));
         // (After the window: on Windows both use COM, and the window has to be the first.)
         if self.user_entry && self.opts.demo.attended() {

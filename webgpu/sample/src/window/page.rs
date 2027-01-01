@@ -10,10 +10,20 @@ pub struct Rumble {
     pub milliseconds: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DisplayModeRequest {
+    Windowed,
+    Borderless,
+    Exclusive,
+}
+
 #[derive(Clone, Default)]
 pub struct Requests {
     pub(super) grab: Rc<Cell<Option<bool>>>,
     pub(super) fullscreen: Rc<Cell<Option<bool>>>,
+    pub(super) display_mode: Rc<Cell<Option<DisplayModeRequest>>>,
+    pub(super) window_size: Rc<Cell<Option<(u32, u32)>>>,
+    pub(super) display_info: Rc<RefCell<String>>,
     /// The page has asked for Escape itself (`navigator.keyboard.lock`).
     pub(super) keeps_escape: Rc<Cell<bool>>,
     /// Another page in place of this one.
@@ -34,6 +44,34 @@ impl Requests {
         sys.set(c, "setFullscreen", c.function(move |c, _, args| {
             fullscreen.set(Some(on(args)));
             Ok(c.undefined())
+        }));
+        let display_mode = page.display_mode.clone();
+        sys.set(c, "setDisplayMode", c.function(move |c, _, args| {
+            let name = args.first().map(|arg| arg.to_string(c)).unwrap_or_default();
+            let parsed = match name.as_str() {
+                "windowed" => Some(DisplayModeRequest::Windowed),
+                "borderless" => Some(DisplayModeRequest::Borderless),
+                "fullscreen" => Some(DisplayModeRequest::Exclusive),
+                _ => None,
+            };
+            if let Some(mode) = parsed {
+                display_mode.set(Some(mode));
+            }
+            Ok(c.undefined())
+        }));
+        let window_size = page.window_size.clone();
+        sys.set(c, "setWindowSize", c.function(move |c, _, args| {
+            let w = args.first().map_or(0., |v| v.to_num(c));
+            let h = args.get(1).map_or(0., |v| v.to_num(c));
+            if w.is_finite() && h.is_finite() && (320.0..=16384.0).contains(&w) && (240.0..=16384.0).contains(&h) {
+                window_size.set(Some((w.round() as u32, h.round() as u32)));
+            }
+            Ok(c.undefined())
+        }));
+        let display_info = page.display_info.clone();
+        sys.set(c, "getDisplayInfo", c.function(move |c, _, _| {
+            let info = display_info.borrow();
+            Ok(c.str(&info))
         }));
         let navigate = page.navigate.clone();
         sys.set(c, "navigate", c.function(move |c, _, _| {
