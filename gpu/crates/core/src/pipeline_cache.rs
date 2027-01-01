@@ -14,6 +14,8 @@
 //!    a name of its own (process id, a count) beside it and renames it over the old one: a reader finds the old file
 //!    or the new one, whole, and a process stopped halfway leaves the old one. The last save wins; what the other
 //!    process compiled meanwhile is compiled once more, by whoever misses it, and saved then.
+//!  - **It is saved while the program runs** too (`settle`): once no pipeline has been made for a moment, away from the
+//!    thread that draws. A game that is stopped or crashes keeps what it has compiled.
 //!  - **It may be deleted** at any time, and is not read past `MAX_BYTES` (a cache nobody cleared starts again).
 
 use sha2::{Digest, Sha256};
@@ -26,6 +28,12 @@ const HEADER: usize = 8 + 8 + 32;
 pub const MAX_BYTES: u64 = 256 << 20;
 /// A save's own file that old was left by a process that stopped: removed when the cache is opened.
 const STALE: std::time::Duration = std::time::Duration::from_secs(600);
+/// `settle` saves once no pipeline was made for this long, and in any case this long after the first that is not saved.
+const QUIET: std::time::Duration = std::time::Duration::from_secs(2);
+const LONGEST: std::time::Duration = std::time::Duration::from_secs(20);
+/// But never this soon after another save. The data of a large game is hundreds of megabytes, and to read, hash and write
+/// all of it for every late pipeline would slow the frames.
+const REST: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The file's bytes for a cache's data.
 pub fn seal(data: &[u8]) -> Vec<u8> {
@@ -112,6 +120,37 @@ pub struct PipelineCache {
     dirty: AtomicBool,
     /// The SHA-256 of the data last read or written: a save of the same data writes nothing.
     saved: std::sync::Mutex<[u8; 32]>,
+    /// Counts the pipelines made with it (`count`).
+    made: AtomicU64,
+}
+
+/// When to save, from the count of pipelines at each look.
+#[derive(Default)]
+pub struct Pace {
+    saved: u64,
+    seen: u64,
+    changed: Option<std::time::Instant>,
+    first: Option<std::time::Instant>,
+    last: Option<std::time::Instant>,
+}
+
+impl Pace {
+    fn due(&mut self, made: u64, now: std::time::Instant) -> bool {
+        if made != self.seen {
+            self.seen = made;
+            self.changed = Some(now);
+            self.first.get_or_insert(now);
+        }
+        if made == self.saved {
+            return false;
+        }
+        let past = |t: Option<std::time::Instant>, d| t.is_some_and(|t| now.duration_since(t) >= d);
+        let due = (past(self.changed, QUIET) || past(self.first, LONGEST)) && (self.last.is_none() || past(self.last, REST));
+        if due {
+            (self.saved, self.first, self.last) = (made, None, Some(now));
+        }
+        due
+    }
 }
 
 impl PipelineCache {
@@ -145,13 +184,32 @@ impl PipelineCache {
             path,
             dirty: AtomicBool::new(false),
             saved: std::sync::Mutex::new(saved),
+            made: AtomicU64::new(0),
         })
     }
 
     /// The cache, for the descriptor of a pipeline about to be made (the next `save` writes it).
     pub fn for_pipeline(&self) -> &wgpu::PipelineCache {
-        self.dirty.store(true, Ordering::Relaxed);
+        self.count();
         &self.cache
+    }
+
+    /// The cache, for a pipeline that a thread makes later. `count` it once it is made: a save before then does not have it.
+    pub fn for_later(&self) -> &wgpu::PipelineCache {
+        &self.cache
+    }
+
+    /// A pipeline was made that the file does not have.
+    pub fn count(&self) {
+        self.dirty.store(true, Ordering::Relaxed);
+        self.made.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Saves if it is time to. For a thread that looks about once a second.
+    pub fn settle(&self, pace: &mut Pace) {
+        if pace.due(self.made.load(Ordering::Relaxed), std::time::Instant::now()) {
+            self.save();
+        }
     }
 
     /// The cache to its file, if a pipeline was made since the last save and the data changed (a pipeline the cache
@@ -182,6 +240,20 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    /// A save waits until no pipeline has been made for a moment, but not for ever, and rests after one. Nothing new needs none.
+    #[test]
+    fn a_save_waits_for_a_quiet_moment() {
+        let start = std::time::Instant::now();
+        let at = |s: f64| start + std::time::Duration::from_secs_f64(s);
+        let mut pace = Pace::default();
+        assert!(!pace.due(0, at(0.0)) && !pace.due(0, at(100.0)));
+        assert!(!pace.due(5, at(101.0)) && !pace.due(5, at(102.0)) && pace.due(5, at(103.0)));
+        assert!(!pace.due(6, at(104.0)) && !pace.due(6, at(162.0)) && pace.due(6, at(163.0)) && !pace.due(6, at(300.0)));
+        // One a second, without a pause.
+        let saves: Vec<u32> = (0..100u32).filter(|&k| pace.due(7 + k as u64, at(400.0 + k as f64))).collect();
+        assert_eq!(saves, [20, 80]);
     }
 
     /// A file is used only if it is whole and ours: cut short, a byte changed, another length, another magic, or the

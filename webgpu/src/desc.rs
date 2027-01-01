@@ -615,6 +615,13 @@ fn constants(s: &StageSpec) -> Vec<(&str, f64)> {
     s.constants.iter().map(|(k, v)| (k.as_str(), *v)).collect()
 }
 
+/// A pipeline was made just now, maybe long after the page asked for it: from here on a save of the cache has it.
+fn count(cache: Option<&wgpu::PipelineCache>) {
+    if let (Some(_), Some(gpu)) = (cache, crate::gpu::get()) {
+        gpu.count_pipeline();
+    }
+}
+
 fn options<'a>(c: &'a [(&'a str, f64)]) -> wgpu::PipelineCompilationOptions<'a> {
     wgpu::PipelineCompilationOptions { constants: c, zero_initialize_workgroup_memory: true }
 }
@@ -660,7 +667,7 @@ impl RenderPipelineSpec {
                 targets,
             }),
         };
-        Ok(dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: self.label.as_deref(),
             layout,
             vertex: wgpu::VertexState { module: vmod, entry_point: self.vertex.entry.as_deref(), compilation_options: options(&vconst), buffers: &buffers },
@@ -670,7 +677,9 @@ impl RenderPipelineSpec {
             fragment,
             multiview_mask: None,
             cache,
-        }))
+        });
+        count(cache);
+        Ok(pipeline)
     }
 }
 
@@ -693,14 +702,16 @@ impl ComputePipelineSpec {
     pub(crate) fn build(&self, dev: &wgpu::Device, inputs: &PipelineInputs, cache: Option<&wgpu::PipelineCache>) -> R<wgpu::ComputePipeline> {
         let layout = inputs.layout.as_ref();
         let c = constants(&self.stage);
-        Ok(dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let pipeline = dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: self.label.as_deref(),
             layout,
             module: &inputs.module,
             entry_point: self.stage.entry.as_deref(),
             compilation_options: options(&c),
             cache,
-        }))
+        });
+        count(cache);
+        Ok(pipeline)
     }
 }
 

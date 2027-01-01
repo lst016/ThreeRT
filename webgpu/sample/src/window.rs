@@ -177,7 +177,7 @@ pub fn install_saves(c: Ctx, sys: Value, script: &str) {
 }
 
 /// Where this program keeps its files
-fn own_folder(script: &str) -> Option<std::path::PathBuf> {
+pub fn own_folder(script: &str) -> Option<std::path::PathBuf> {
     match packaged(script, "id") {
         Some(id) => Some(application_data()?.join(id)),
         None => Some(std::path::Path::new(script).with_file_name("_saves")),

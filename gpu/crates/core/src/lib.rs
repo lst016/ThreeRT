@@ -273,10 +273,27 @@ impl GpuContext {
             .map(PipelineCache::for_pipeline)
     }
 
+    /// See `PipelineCache::for_later`.
+    pub fn cache_for_later(&self) -> Option<&wgpu::PipelineCache> {
+        self.pipeline_cache.as_ref().map(PipelineCache::for_later)
+    }
+
+    /// See `PipelineCache::count`.
+    pub fn count_pipeline(&self) {
+        if let Some(c) = &self.pipeline_cache {
+            c.count();
+        }
+    }
+
     pub fn save_pipeline_cache(&self) {
         if let Some(c) = &self.pipeline_cache {
             c.save();
         }
+    }
+
+    /// See `PipelineCache::settle`. False if there is no cache to save.
+    pub fn settle_pipeline_cache(&self, pace: &mut pipeline_cache::Pace) -> bool {
+        self.pipeline_cache.as_ref().map(|c| c.settle(pace)).is_some()
     }
 
     pub fn timestamp_period_ns(&self) -> Option<f32> {

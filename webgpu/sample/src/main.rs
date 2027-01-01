@@ -384,6 +384,9 @@ fn main() {
         // smaller allocation blocks for this host, including on resize.
         #[cfg(feature = "hybrid")]
         memory_hints: wgpu::MemoryHints::MemoryUsage,
+        // A packaged game compiles its pipelines once, not at every start.
+        #[cfg(feature = "hybrid")]
+        pipeline_cache: window::own_folder(&o.script).map(|folder| folder.join("pipelines")),
         #[cfg(feature = "hybrid")]
         extra_features: (match std::env::var("THREERT_HWRT").as_deref() {
             Ok("0") => wgpu::Features::empty(),

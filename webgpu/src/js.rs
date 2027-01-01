@@ -1681,7 +1681,7 @@ fn render_pipeline(c: Ctx, a: &[Value]) -> Result<Result<u32, String>, String> {
     Ok(with(|st| -> Result<u32, String> {
         let inputs = spec.resolve(&st.slab)?;
         let label = spec.label.as_deref().map(Into::into);
-        let cache = st.pipeline_cache.as_ref().or_else(|| g.cache()).cloned();
+        let cache = st.pipeline_cache.as_ref().or_else(|| g.cache_for_later()).cloned();
         let pipeline = st.compiler(&g).later(move |device| spec.build(device, &inputs, cache.as_ref()));
         Ok(st.slab.insert(Res::RenderPipeline(crate::res::RenderRes { pipeline, label })))
     }))
@@ -1693,7 +1693,7 @@ fn compute_pipeline(c: Ctx, a: &[Value]) -> Result<Result<u32, String>, String> 
     Ok(with(|st| -> Result<u32, String> {
         let inputs = spec.resolve(&st.slab)?;
         let (label, rays) = (spec.label.clone(), inputs.rays);
-        let cache = st.pipeline_cache.as_ref().or_else(|| g.cache()).cloned();
+        let cache = st.pipeline_cache.as_ref().or_else(|| g.cache_for_later()).cloned();
         let pipeline = st.compiler(&g).later(move |device| spec.build(device, &inputs, cache.as_ref()));
         Ok(st.slab.insert(Res::ComputePipeline(crate::res::ComputeRes::new(pipeline, label, rays))))
     }))
@@ -1736,7 +1736,7 @@ fn queue_compile(c: Ctx, spec: crate::pipelines::Spec) -> NativeResult {
     let tok = token();
     with(|st| {
         st.compiler(&g);
-        let cache = st.pipeline_cache.as_ref().or_else(|| g.cache());
+        let cache = st.pipeline_cache.as_ref().or_else(|| g.cache_for_later());
         match st.compiler.as_ref().unwrap().enqueue(tok, spec, &st.slab, cache) {
             Ok(()) => Ok(args::num_val(c, tok)),
             Err(error) => Ok(c.array(&[id_val(c, 0), c.str(&error), c.str("validation")])),
