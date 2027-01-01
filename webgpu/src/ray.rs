@@ -97,8 +97,9 @@ struct Packing {
 const PACKED_TRIANGLES: u64 = 1024;
 /// So many are copied in one frame. Each takes an allocation.
 const PACKED_A_FRAME: usize = 8;
-/// On Android only large transactions are packed, at once (`prebuild`).
-const PACKS: bool = cfg!(not(target_os = "android"));
+/// On Android only large transactions are packed, at once (`prebuild`). On Metal none are: each copy is a command buffer
+/// that the ones with rays wait for, and it would have to be held back with the build that it copies.
+const PACKS: bool = cfg!(not(target_os = "android")) && !WATCHED;
 
 #[derive(Default)]
 pub struct Scene {
