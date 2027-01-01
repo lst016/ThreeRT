@@ -7,7 +7,7 @@ import { BatchedObjects, isBatched } from "../../scene/batched.ts";
 import { contentOf } from "../../scene/geometry-content.ts";
 import { type OpaquePlan, OpaquePlans } from "../../scene/opaque-plan.ts";
 import { setOutlinesApart } from "../../scene/outlines.ts";
-import { facesOf, type PositionGroup, PositionGroups, receivesOnly, sectionPacket, type Surface, transmits } from "../../scene/sections.ts";
+import { cameFromOf, copyKeys, facesOf, type PositionGroup, PositionGroups, receivesOnly, sectionPacket, type Surface, transmits } from "../../scene/sections.ts";
 import type { DrawRange } from "../../scene/triangles.ts";
 import { problem } from "../../tables/diagnostics.ts";
 import { traits } from "../../tables/materials/programs.ts";
@@ -292,6 +292,8 @@ export class SceneMeshes {
     const { camera, input: { motion, materialGuides, traceReflections } } = this, { stats } = view;
     stats.receiverMeshes = stats.receiverMeshes! + 1;
     camera.receive(batched?.source ?? o, parts, alone);
+    // The vertex programs of these tell the G-buffer how they moved. The attachment stays, as for `threeRTMorph`.
+    if (motion && (copyKeys(o) || parts.some(p => cameFromOf(p.material)))) this.morphs = view.vertexMotion = true;
     for (const { material, program, diagnostic } of parts) {
       const updates = program?.result?.cameraUpdates;
       if (materialGuides && !updates && supportsAlbedo(material, o)) camera.albedoSurfaces.add(material);

@@ -1,10 +1,12 @@
-import type * as THREE from "three/webgpu";
+import * as THREE from "three/webgpu";
 import type { NativeWorld } from "../../three-compat.ts";
 import { ObjectVertices } from "../scene/instance-vertices.ts";
 import type { NativeSyncResult } from "../scene/instances.ts";
-import { transmits } from "../scene/sections.ts";
+import { cameFromOf, copyKeys, transmits } from "../scene/sections.ts";
 import type { MotionBatch, MotionTable } from "./motion.ts";
 import type { InstanceReader, Placed } from "./rays/reader.ts";
+
+const unmoved = new THREE.Matrix4();
 
 /** Tells the motion table where the copies of each mesh are, and gives the mesh its histories. */
 export class MotionReader implements InstanceReader {
@@ -17,8 +19,17 @@ export class MotionReader implements InstanceReader {
   open(mesh: Placed) {
     const { motion } = this, { draw: { o, record, content, parts, shadowOnly, batched, deformed, crowd }, count } = mesh;
     if (shadowOnly) return false;
+    const seen = !mesh.traced && mesh.chunk === undefined, grouped = Array.isArray(o.material);
+    // Their own graphs say where all copies of the mesh were. One row holds for all of them.
+    if (seen && !deformed?.instances && parts.every(p => cameFromOf(p.material))) {
+      for (const material of new Set(parts.map(p => p.material))) {
+        const own = grouped ? material : undefined;
+        motion.add(o, motion.register(o, 1, own), 0, unmoved, undefined, content, own);
+      }
+      return false;
+    }
     // A material used by several groups shares a single motion identity.
-    const tracks = mesh.tracks = Array.isArray(o.material) ? new Map<THREE.Material, MotionBatch>() : undefined;
+    const tracks = mesh.tracks = grouped ? new Map<THREE.Material, MotionBatch>() : undefined;
     for (const part of parts) {
       if (part.decal || part.layer || transmits(part.traced)) continue;
       part.history = tracks?.get(part.material) ??
@@ -27,7 +38,9 @@ export class MotionReader implements InstanceReader {
       if (batched) motion.drawnBy(batched.source, part.history);
       if (crowd) motion.crowd(part.history, crowd, record.last, content, tracks ? part.material : undefined);
     }
-    mesh.history = parts[0].history;
+    const history = mesh.history = parts[0].history;
+    const keys = seen && !deformed?.instances && o instanceof THREE.InstancedMesh && !tracks && history && copyKeys(o);
+    if (keys && motion.addCopies(o, history, undefined, count, content, keys)) return false;
     return !!mesh.history || !!tracks?.size;
   }
 

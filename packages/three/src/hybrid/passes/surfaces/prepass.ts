@@ -1,8 +1,8 @@
 import * as THREE from "three/webgpu";
-import { Discard, Fn, context, float, frontFacing, mrt, negateOnBackSide, normalWorldGeometry, output, positionWorld, uniform, vec3, vec4 } from "three/tsl";
+import { Discard, Fn, context, float, frontFacing, mrt, negateOnBackSide, normalWorldGeometry, output, positionWorld, uniform, varying, vec3, vec4 } from "three/tsl";
 import { cameFromInWorld } from "../../../came-from.ts";
 import { isBatched } from "../../scene/batched.ts";
-import { cutout as hasCutout, ownVertices, untracedSurface, type Surface } from "../../scene/sections.ts";
+import { cameFromOf, copyKeys, cutout as hasCutout, ownVertices, untracedSurface, type Surface } from "../../scene/sections.ts";
 import { sourceGraph } from "../../shared/source.ts";
 import {
   packNormal,
@@ -62,6 +62,9 @@ const sharpPixels = (source: THREE.Material) => Fn(() => {
   Discard(surface.z.greaterThanEqual(sharpGloss));
   return surface;
 })();
+/** From where a vertex is now to where it was. The subtraction is done per vertex, where both are exact. */
+const wentFrom = (source: THREE.Material, came: THREE.Node<"vec3">) =>
+  varying(vec3(sourceGraph(source, came) as THREE.Node<"vec3">).sub(positionWorld)) as THREE.Node<"vec3">;
 /** Fully clear glass shows no reflection. */
 const CLEAR = 1e-4;
 
@@ -143,6 +146,9 @@ export class NormalMaterials {
     const delta = vertices?.delta ?? (pulled && this.moves && (pulled.source ?? source).userData.threeRTMorph ? cameFromInWorld : undefined);
     // A receiver that no ray meets has no deformed copy: its own graph moves it here as in the camera's pass.
     const own = !vertices && !pulled && ownVertices(source);
+    // Its own graph also knows where it was, or the application vouches for the matrices of every copy.
+    const came = !vertices && !pulled && this.moves ? cameFromOf(source) : undefined;
+    const keyed = (own || !!(source as Surface).positionNode) && !vertices && !pulled && this.moves && !came && !!object && !!copyKeys(object);
     const authored = !vertices && !pulled && !own && !(source as Surface).vertexNode ? (source as Surface).positionNode : null;
     const position = authored ? sourceGraph(source, authored) as THREE.Node<"vec3"> : vertices?.position;
     const mat = source as THREE.MeshStandardMaterial;
@@ -167,10 +173,10 @@ export class NormalMaterials {
     const flags = Number(surface) + 2 * Number(albedo) + 4 * Number(coat) + 8 * Number(apart);
     const variant = grouped || cutout || origin || shaded || pulled || own || placed ? base + 48 * (flags + 16 * (mat.id + 1)) : base;
     const key = pulled ? variant + (this.scalar ? "r" : "s") + (delta ? "m" : "") + (id?.id ?? "") + ":" + (pulled.row?.id ?? "") :
-      delta || position ? variant + ":" + (delta?.id ?? "") + ":" + (position?.id ?? "") + (untraced ? ":" + untraced : "") :
-      own ? variant + ":own" + (untraced ? ":" + untraced : "") : untraced ? variant + "::" + untraced : variant;
+      delta || position ? variant + ":" + (delta?.id ?? "") + ":" + (position?.id ?? "") + (came ? ":came" : keyed ? ":keyed" : "") + (untraced ? ":" + untraced : "") :
+      own ? variant + (came ? ":came" : keyed ? ":keyed" : ":own") + (untraced ? ":" + untraced : "") : untraced ? variant + "::" + untraced : variant;
     const entry = this.entries.get(key) ??
-      this.create(key, source, { flat, grouped, shaded, position, pulled, motion, output: cutout || this.attachments, own: variant !== base || !!authored });
+      this.create(key, source, { flat, grouped, shaded, position, pulled, motion, output: cutout || this.attachments, own: variant !== base || !!authored, whole: !!came });
     const normal = entry.material;
     if (this.cachePerFrame && entry.view === this.view) return normal;
     entry.frame = this.frame;
@@ -187,11 +193,12 @@ export class NormalMaterials {
       const outputs = () => mrt({
         ...(origin && { shadowDelta: vec4(vec3(sourceGraph(source, origin) as THREE.Node<"vec3">).sub(positionWorld), 0) }),
         ...(id && { shadowDelta: meshletSurface(id, this.scalar, mat.side === THREE.BackSide && !grouped) }),
-        ...(delta && { vertexDelta: vec4(delta, 1) }),
+        ...(delta ? { vertexDelta: vec4(delta, 1) } : came ? { vertexDelta: vec4(wentFrom(source, came), 1) } :
+          keyed ? { vertexDelta: vec4(0, 0, 0, 1) } : {}),
         ...(surface && { reflectionSurface: reflectionSurface(source, apart) }),
         ...(albedo && { materialAlbedo: materialAlbedo(source) }),
       });
-      normal.mrtNode = origin || id || delta || (shaded && ownGloss(source)) ? outputs()
+      normal.mrtNode = origin || id || delta || came || keyed || (shaded && ownGloss(source)) ? outputs()
         : shaded && !this.pane ? this.share("mrt" + flags, outputs) : null;
       normal.needsUpdate = true;
     }
@@ -235,10 +242,12 @@ export class NormalMaterials {
     return node;
   }
 
-  private create(key: number | string, source: THREE.Material, { flat, grouped, shaded, position, pulled, motion, output, own }: {
+  private create(key: number | string, source: THREE.Material, { flat, grouped, shaded, position, pulled, motion, output, own, whole }: {
     flat: boolean; grouped: boolean; shaded: boolean; output: boolean;
     /** It goes with the source material. */
     own: boolean;
+    /** All copies share one row of the motion table: their own graph moves them. */
+    whole: boolean;
     position?: THREE.Node<"vec3">; pulled?: Pulled; motion?: MotionTable;
   }) {
     const mat = source as THREE.MeshStandardMaterial;
@@ -264,7 +273,7 @@ export class NormalMaterials {
     const group = grouped ? mat : undefined;
     const write = () => {
       const n = flat ? normalWorldGeometry : negateOnBackSide(normalWorldGeometry);
-      if (motion) return motion.pack(n, group, pulled?.row);
+      if (motion) return motion.pack(n, group, pulled?.row, whole);
       if (this.pane && shaded) return sharpPixels(source);
       const width = uniform(1).onObjectUpdate(({ object }) => {
         const m = group ?? ((object as THREE.Mesh).material as THREE.MeshStandardMaterial);
@@ -274,7 +283,7 @@ export class NormalMaterials {
     };
     // A group has its own row in the motion data, and a draw of many objects has one for each.
     const sharp = this.pane && shaded;
-    const data = group || pulled || (sharp && ownGloss(source)) ? write()
+    const data = group || pulled || whole || (sharp && ownGloss(source)) ? write()
       : this.share(["data", flat, !!motion, sharp, sharp && hasCoat(source)].join(), write);
     if (output) normal.outputNode = data;
     else normal.fragmentNode = data;

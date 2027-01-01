@@ -6,6 +6,7 @@ import * as THREE from "three/webgpu";
 import { crowdReport, type Crowds as Host, type RayScene } from "../../../three-compat.ts";
 import { drawInstances, type Range, type Sent, Written } from "../../scene/attributes.ts";
 import { sphereOf } from "../../scene/geometry-content.ts";
+import { cameFromOf, copyKeys } from "../../scene/sections.ts";
 import { comparable } from "../../scene/instances.ts";
 import { type CrowdRows, numbered, numberOutside } from "../../tables/motion.ts";
 import type { Placing } from "../../tables/rays/placing.ts";
@@ -267,7 +268,9 @@ export class Crowds {
     draws.forEach((draw, i) => {
       counts[i] = instancesOf(draw);
       if (met(draw)) traced.push(i);
-      else if (histories) drawn.push(i);
+      // Camera-only keys index the original list, not the host's near slots. Vertex programs
+      // that supply previous positions register a shared row on the original mesh as well.
+      else if (histories && !copyKeys(draw.o) && !draw.parts.some(p => cameFromOf(p.material))) drawn.push(i);
     });
     view.camera.setFromMatrixPosition(camera.matrixWorld);
     // The ray scene has no slots for these, so all that have room may come at once.

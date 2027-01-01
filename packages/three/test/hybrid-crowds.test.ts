@@ -145,6 +145,22 @@ test("meshes that no ray meets have a budget of their own, and those that cannot
   assert.deepEqual(host.looks.map(({ count }) => count), [900]);
 });
 
+test("camera-only keys and authored vertex motion stay on their source when histories overflow", () => {
+  const { arrange } = budget(100), keyed = crowd(200), bent = crowd(200), ordinary = crowd(200);
+  keyed.userData.threeRTKeys = Int32Array.from({ length: 200 }, (_, i) => 199 - i);
+  const material = bent.material as THREE.MeshStandardNodeMaterial;
+  material.positionNode = material.userData.threeRTCameFrom = new THREE.Node();
+  const draws = [draw(keyed), draw(bent), draw(ordinary)];
+  draws[1].parts = [{ material, traced: material, side: material.side, group: 0, start: 0, count: 36 }];
+  assert.equal(arrange(draws, false), 0);
+  assert.equal(draws[0].o, keyed);
+  assert.equal(draws[1].o, bent);
+  assert.equal(draws[2].crowd!.source, ordinary);
+  const traced = [draw(keyed)];
+  assert.equal(arrange(traced), 200 - Math.floor(100 * 15 / 16));
+  assert.equal(traced[0].crowd!.source, keyed);
+});
+
 test("a mesh with other arrays starts again, and one that is gone is forgotten", () => {
   const { host, crowds, arrange } = budget(100), a = crowd(200), b = crowd(200);
   arrange([draw(a), draw(b)]);

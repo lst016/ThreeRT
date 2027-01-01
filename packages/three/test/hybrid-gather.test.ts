@@ -2547,6 +2547,47 @@ test("a mesh that no ray meets keeps its light, without a deformed copy", () => 
   (input.deformations as { add: unknown }).add = add;
 });
 
+test("a crowd whose own program says where it was shares one row, and the G-buffer has room for its motion", () => {
+  const { scene, frame, input } = fixture();
+  const motion = new MotionTable();
+  (input as { motion?: MotionTable }).motion = motion;
+  class Skinned extends T.MeshStandardNodeMaterial {
+    override setupPosition(builder: T.NodeBuilder) { return super.setupPosition(builder); }
+  }
+  const crowd = new T.InstancedMesh(new T.BoxGeometry(), new Skinned(), 200), at = new T.Matrix4();
+  const used = () => (motion.rows as unknown as { count: number }).count;
+  scene.add(crowd);
+  frame();
+  assert.equal(used(), 200 * 16);
+  Object.defineProperty((crowd.material as T.Material).userData, "threeRTCameFrom", { value: T.TSL.vec3(0), enumerable: false });
+  const row = () => { const { data } = motion.rows as unknown as { data: Float32Array }; return Array.from(data.subarray(0, 16)); };
+  frame();
+  assert.equal(used(), 16);
+  const first = row();
+  for (let i = 0; i < 200; i++) crowd.setMatrixAt(i, at.makeTranslation(i, 1, 0));
+  crowd.instanceMatrix.needsUpdate = true;
+  frame();
+  assert.deepEqual(row(), first, "its matrices say nothing more, and the ID stays");
+  assert.equal(motion.moving, 0);
+});
+
+test("grass that only the camera sees and that bends by its position graph shares one row too", () => {
+  const { scene, frame, input } = fixture();
+  const motion = new MotionTable();
+  (input as { motion?: MotionTable }).motion = motion;
+  const blades = new T.MeshStandardNodeMaterial();
+  blades.positionNode = T.TSL.positionLocal.add(T.TSL.vec3(0.1, 0, 0));
+  const field = new T.InstancedMesh(new T.PlaneGeometry(), blades, 200);
+  field.userData.threeRTTraced = false;
+  scene.add(field);
+  const used = () => (motion.rows as unknown as { count: number }).count;
+  assert.equal(frame().receiverMeshes, 1);
+  assert.equal(used(), 200 * 16);
+  Object.defineProperty(blades.userData, "threeRTCameFrom", { value: T.TSL.vec3(0), enumerable: false });
+  frame();
+  assert.equal(used(), 16);
+});
+
 test("a batch that no ray meets keeps its light", () => {
   const { scene, frame, draws } = fixture();
   const batch = new T.BatchedMesh(1, 24, 36, new T.MeshStandardMaterial());

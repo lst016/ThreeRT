@@ -168,6 +168,10 @@ type Copies = Surface & {
   /** Where each was in the last frame, as three rows of four. */
   poses: Float32Array;
   ids: Float64Array;
+  /** By the keys of the copies, and not by their places. */
+  keyed?: boolean;
+  /** The ID of the copies without a key. */
+  resting?: number;
 };
 
 export type MotionBatch = {
@@ -602,15 +606,32 @@ export class MotionTable {
   }
 
   /** Copies that no ray meets and that their own matrices place in the scene: a crowd, the traffic. Goes through all of
-   * them at once, in arrays. `slots` are those of an `InstanceTracker`'s batch. False: the batch has to be added copy by copy. */
-  addCopies(mesh: THREE.InstancedMesh, batch: MotionBatch, slots: Int32Array, count: number, content = contentOf(mesh.geometry).look()) {
-    const { frames } = batch, local = mesh.instanceMatrix.array;
+   * them at once, in arrays. `slots` are those of an `InstanceTracker`'s batch. False: the batch has to be added copy by copy.
+   * With `keys` the history of a copy goes with its key instead of its place, and there are no slots. */
+  addCopies(mesh: THREE.InstancedMesh, batch: MotionBatch, slots: Int32Array | undefined, count: number,
+      content = contentOf(mesh.geometry).look(), keys?: Int32Array) {
+    let { frames } = batch, size = count;
+    if (keys) {
+      if (keys.length < count) return false;
+      for (let i = 0; i < count; i++) {
+        const key = keys[i];
+        if (!(key >= -1 && key < MAX_ROWS)) return false;
+        if (key >= size) size = key + 1;
+      }
+      if (!frames || frames.length < size) {
+        const longer = new Float64Array(Math.max(size, (frames?.length ?? 0) * 2));
+        if (frames) longer.set(frames);
+        frames = batch.frames = longer;
+      }
+    }
+    const local = mesh.instanceMatrix.array;
     if (!frames || this.validateColor || batch.copies !== 1 || !(local instanceof Float32Array) ||
         mesh.matrixWorld.elements.some((v, i) => v !== (i % 5 ? 0 : 1))) return false;
     const m = mesh.material as THREE.Material;
     let { flat } = batch;
-    if (!flat || flat.ids.length < count) {
-      const size = Math.max(count, (flat?.ids.length ?? 0) * 2), poses = new Float32Array(size * 12), ids = new Float64Array(size);
+    if (!flat || flat.ids.length < size) {
+      size = Math.max(size, (flat?.ids.length ?? 0) * 2);
+      const poses = new Float32Array(size * 12), ids = new Float64Array(size);
       if (flat) {
         poses.set(flat.poses);
         ids.set(flat.ids);
@@ -621,25 +642,34 @@ export class MotionTable {
       }
       flat = batch.flat = { material: m, materialVersion: -1, content: -1, revision: -1, ...flat, poses, ids };
     }
+    // A place says nothing about a key, nor the other way round.
+    if (!!flat.keyed !== !!keys) { frames.fill(Infinity); flat.keyed = !!keys; }
     const same = goesOn(flat, m, content, 0);
     const { poses, ids } = flat, { frame, pose: now, step } = this;
     for (let i = 0; i < count; i++) {
-      if (slots[i] >= 0) {
+      const at = keys ? keys[i] : i;
+      if (!slots) { /* Every row is written: the copies have changed places. */ }
+      else if (slots[i] >= 0) {
         if (frames[i] < 0 || batch.rewrite) this.retain(batch, i);
         else { frames[i] = frame; this.rows.retain(batch.offset + i); }
         continue;
       }
-      if (slots[i] === -1) continue;
-      const o = i * 16, q = i * 12;
+      else if (slots[i] === -1) continue;
+      if (at < 0) {
+        // It lies still, so it does not matter which one it is.
+        this.write3x4(batch, i, flat.resting ??= ++this.next, undefined, 0);
+        continue;
+      }
+      const o = i * 16, q = at * 12;
       const a = local[o], b = local[o + 4], c = local[o + 8], d = local[o + 1], e = local[o + 5], f = local[o + 9],
         h = local[o + 2], j = local[o + 6], k = local[o + 10], x = local[o + 12], y = local[o + 13], z = local[o + 14];
       const A = e * k - f * j, B = f * h - d * k, C = d * j - e * h, det = a * A + b * B + c * C;
-      if (!Number.isFinite(det) || det === 0) { slots[i] = -1; continue; }
-      const previous = Math.abs(frames[i]), valid = same && ids[i] > 0 && previous === frame - 1;
+      if (!Number.isFinite(det) || det === 0) { if (slots) slots[i] = -1; continue; }
+      const previous = Math.abs(frames[at]), valid = same && ids[at] > 0 && previous === frame - 1;
       now[0] = a; now[1] = b; now[2] = c; now[3] = x; now[4] = d; now[5] = e; now[6] = f; now[7] = y; now[8] = h; now[9] = j; now[10] = k; now[11] = z;
       let moved = false;
       if (valid) for (let n = 0; n < 12; n++) if (poses[q + n] !== now[n]) { moved = true; break; }
-      if (!valid && previous !== frame) ids[i] = this.identity(batch, i);
+      if (!valid && previous !== frame) ids[at] = this.identity(batch, i);
       if (moved) {
         // From where it is now to where it was: the pose before times the inverse of this one.
         const s = 1 / det, A1 = (c * j - b * k) * s, B1 = (a * k - c * h) * s, C1 = (b * h - a * j) * s, A2 = (b * f - c * e) * s, B2 = (c * d - a * f) * s, C2 = (a * e - b * d) * s;
@@ -654,10 +684,10 @@ export class MotionTable {
         this.moving++;
         if (!this.bounds.incomplete) this.bounds.moved3x4(content.geometry, poses, q, now, 0);
       }
-      this.write3x4(batch, i, ids[i], moved ? step : undefined, 0);
-      frames[i] = moved ? -frame : frame;
+      this.write3x4(batch, i, ids[at], moved ? step : undefined, 0);
+      frames[at] = moved ? -frame : frame;
       for (let n = 0; n < 12; n++) poses[q + n] = now[n];
-      slots[i] = 0;
+      if (slots) slots[i] = 0;
     }
     return true;
   }
@@ -894,10 +924,11 @@ export class MotionTable {
     return others ? this.addressOf(others) - MAX_ROWS : 0;
   }
 
-  pack(n: THREE.Node<"vec3">, material?: THREE.Material, row?: THREE.Node<"float">) {
+  /** `whole`: all copies share the first row. */
+  pack(n: THREE.Node<"vec3">, material?: THREE.Material, row?: THREE.Node<"float">, whole = false) {
     const first = uniform(0).onObjectUpdate(({ object }) => this.prepassOffset(object!, material));
     const outside = uniform(0).onObjectUpdate(({ object }) => this.prepassOffsetOutside(object!, material));
-    const index = row ?? Fn((_: [], builder: THREE.NodeBuilder) => {
+    const index = row ?? (whole ? first : Fn((_: [], builder: THREE.NodeBuilder) => {
       const { object } = builder;
       if (numbered(object, (builder as unknown as { needsPreviousData(): boolean }).needsPreviousData())) {
         const copy = (new CopyNumber(this) as unknown as THREE.Node<"uint">).toFloat();
@@ -905,7 +936,7 @@ export class MotionTable {
       }
       // The draws of a BatchedMesh are in another order for every camera.
       return first.add(((object as THREE.BatchedMesh).isBatchedMesh ? batchIndirectIndex : instanceIndex).toFloat());
-    })();
+    })());
     const oct = packNormal(n);
     // Binary16 represents every integer from -2048 through 2048 exactly.
     const high = index.div(2048).floor();

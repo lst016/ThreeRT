@@ -163,6 +163,20 @@ export function ownVertices(material: THREE.Material) {
   return !!m.isNodeMaterial && m.setupPosition !== THREE.NodeMaterial.prototype.setupPosition;
 }
 
+/** Where a vertex of such a program, or of a `positionNode`, was a frame ago, in the world: `material.userData.threeRTCameFrom`,
+ * a vec3 node for the vertex stage. The program alone knows how a crowd's limbs move: the matrices of its copies only tell
+ * how each went. */
+export function cameFromOf(material: THREE.Material) {
+  return ownVertices(material) || (material as Surface).positionNode ? material.userData.threeRTCameFrom as THREE.Node<"vec3"> | undefined : undefined;
+}
+
+/** Whole numbers that stay with the copies of an instanced mesh that only the camera sees, in the order of its matrices:
+ * `mesh.userData.threeRTKeys`. A list that is sorted or culled anew for each frame has other copies at the same places. -1 for a copy that
+ * lies still. */
+export function copyKeys(mesh: THREE.Object3D) {
+  return mesh.userData.threeRTKeys as Int32Array | undefined;
+}
+
 /** Whether the camera can draw it in the light of the rays although no ray meets it. The G-buffer then has it from its own
  *  vertex and coverage graphs, so it needs neither positions on the CPU nor an acceleration structure. */
 export function receivesOnly(mesh: THREE.Mesh, material: THREE.Material) {

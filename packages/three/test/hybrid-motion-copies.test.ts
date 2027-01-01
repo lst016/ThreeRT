@@ -143,3 +143,27 @@ test("a crowd at rest keeps its rows, and one that is placed by its parent is ad
   mesh.updateMatrixWorld(true);
   assert.equal(table.addCopies(mesh, history, slots, COUNT), false);
 });
+
+test("with keys the history of a copy follows it through a list in another order", () => {
+  const mesh = crowd(), table = new MotionTable(), m = new THREE.Matrix4(), keys = new Int32Array(COUNT);
+  const place = (order: (i: number) => number, step: number) => {
+    for (let i = 0; i < COUNT; i++) {
+      const who = order(i);
+      keys[i] = who === 5 ? -1 : who * 8 + 3;
+      mesh.setMatrixAt(i, m.makeTranslation(who * 4, who === 5 ? 0 : step * 0.1, 0));
+    }
+    table.begin();
+    const history = table.register(mesh, COUNT);
+    assert.equal(table.addCopies(mesh, history, undefined, COUNT, undefined, keys), true);
+    return rows(table, history.offset);
+  };
+  const first = place(i => i, 0), second = place(i => COUNT - 1 - i, 1), third = place(i => (i + 9) % COUNT, 1);
+  for (let i = 0; i < COUNT; i++) {
+    const who = COUNT - 1 - i;
+    assert.equal(second[i][12], first[who][12], "the same copy, the same ID");
+    assert.ok(Math.abs(second[i][7] - (who === 5 ? 0 : -0.1)) < 1e-6 && second[i][3] === 0, "only its own step, not the way to another copy");
+    assert.equal(third[i][7], 0, "it has stopped");
+  }
+  keys[0] = -2;
+  assert.equal(table.addCopies(mesh, table.register(mesh, COUNT), undefined, COUNT, undefined, keys), false);
+});
