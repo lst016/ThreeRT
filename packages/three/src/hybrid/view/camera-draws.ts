@@ -28,12 +28,12 @@ export class CameraDraws {
 
   /** A mesh has light from the rays, at least on its solid parts. `whole`: these are all of its parts. */
   receive(object: THREE.Object3D, parts: readonly (DrawSection & { traced: THREE.Material })[], whole: boolean) {
-    if (whole && parts.length === 1) {
+    const previous = this.receivers.get(object);
+    if (whole && parts.length === 1 && (!previous || previous === parts[0].material)) {
       this.receivers.set(object, parts[0].material);
       return;
     }
-    const previous = this.receivers.get(object);
-    const receivers = previous instanceof Set ? previous : new Set<THREE.Material>();
+    const receivers = previous instanceof Set ? previous : new Set<THREE.Material>(previous ? [previous] : undefined);
     for (const part of parts)
       if (!part.layer && !part.decal && !transmits(part.traced)) receivers.add(part.material);
     this.receivers.set(object, receivers);

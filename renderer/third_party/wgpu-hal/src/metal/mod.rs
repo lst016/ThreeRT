@@ -24,9 +24,18 @@ mod adapter;
 mod command;
 mod conv;
 mod device;
+mod fault;
+#[cfg(feature = "fault-injection")]
+mod fault_injection;
+#[cfg(feature = "fault-injection")]
+mod frame_log;
+mod gate;
 mod icb;
 mod icb_probe;
+mod inline;
 mod library_from_metallib;
+mod line;
+mod slots;
 mod surface;
 mod time;
 
@@ -48,15 +57,19 @@ use objc2::{
 use objc2_foundation::{ns_string, NSString};
 use objc2_metal::{
     MTLAccelerationStructure, MTLAccelerationStructureCommandEncoder, MTLArgumentBuffersTier,
-    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandQueue, MTLComputeCommandEncoder,
-    MTLComputePipelineState, MTLCounterSampleBuffer, MTLCullMode, MTLDepthClipMode,
-    MTLDepthStencilState, MTLDevice, MTLDrawable, MTLIndexType, MTLLanguageVersion, MTLLibrary,
-    MTLPrimitiveType, MTLReadWriteTextureTier, MTLRenderCommandEncoder, MTLRenderPipelineState,
-    MTLRenderStages, MTLResource, MTLResourceUsage, MTLSamplerState, MTLSharedEvent, MTLSize,
-    MTLTexture, MTLTextureType, MTLTriangleFillMode, MTLWinding,
+    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue,
+    MTLComputeCommandEncoder, MTLComputePipelineState, MTLCounterSampleBuffer, MTLCullMode,
+    MTLDepthClipMode, MTLDepthStencilState, MTLDevice, MTLDrawable, MTLFence, MTLIndexType,
+    MTLLanguageVersion, MTLLibrary, MTLPrimitiveType, MTLReadWriteTextureTier,
+    MTLRenderCommandEncoder, MTLRenderPipelineState, MTLRenderStages, MTLResource,
+    MTLResourceUsage, MTLSamplerState, MTLSharedEvent, MTLSize, MTLTexture, MTLTextureType,
+    MTLTriangleFillMode, MTLWinding,
 };
 use objc2_quartz_core::CAMetalLayer;
 use wgpu_sync::{atomic, Condvar, Mutex, OnceCell, RwLock};
+
+pub use fault::GpuFaults;
+pub use gate::Built;
 
 #[derive(Clone, Debug)]
 pub struct Api;
@@ -502,34 +515,18 @@ static_assertions::assert_impl_all!(Adapter: Send, Sync);
 
 /// ThreeRT: how long the GPU has worked for this process, by its own clock (PATCH.md).
 pub mod busy {
-    use objc2::{rc::Retained, runtime::ProtocolObject};
-    use objc2_metal::MTLCommandBuffer;
-
     /// When the last command buffer ended, and the nanoseconds so far.
     static DONE: std::sync::Mutex<(f64, u64)> = std::sync::Mutex::new((0.0, 0));
 
-    /// Counts the command buffers of one submission when the last of them ends: one call back, not one for each.
-    pub(super) fn watch(buffers: &[Retained<ProtocolObject<dyn MTLCommandBuffer>>]) {
-        let Some(last) = buffers.last() else {
-            return;
-        };
-        let all = buffers.to_vec();
-        let block = block2::RcBlock::new(
-            move |_: core::ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
-                for buffer in &all {
-                    let (start, end) = (buffer.GPUStartTime(), buffer.GPUEndTime());
-                    // Buffers overlap: the next one's vertices are drawn beside the last one's fragments. A moment counts once.
-                    let from = start.max(done.0);
-                    if start > 0.0 && end > from {
-                        done.1 += ((end - from) * 1e9) as u64;
-                        done.0 = end;
-                    }
-                }
-            },
-        );
-        // SAFETY: the block takes what the signature says and is copied by Metal.
-        unsafe { last.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
+    /// Adds a completed command buffer that ran from `start` to `end`, in seconds.
+    pub(super) fn add(start: f64, end: f64) {
+        let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+        // Buffers overlap: the next one's vertices are drawn beside the last one's fragments. A moment counts once.
+        let from = start.max(done.0);
+        if start > 0.0 && end > from {
+            done.1 += ((end - from) * 1e9) as u64;
+            done.0 = end;
+        }
     }
 
     /// Nanoseconds of GPU work since the process began, of all command buffers that have completed.
@@ -556,13 +553,21 @@ impl Queue {
         raw: Retained<ProtocolObject<dyn MTLCommandQueue>>,
         timestamp_period: f32,
     ) -> Self {
+        let acceleration_structure_fence = raw.device().newFence();
+        let slots = slots::Slots::default();
+        let health = Arc::new(fault::Health::new(&slots));
         Self {
             shared: Arc::new(QueueShared {
                 raw,
-                command_buffer_created_not_submitted: atomic::AtomicUsize::new(0),
+                command_buffer_created_not_submitted: slots,
                 pending_waits: Mutex::new(Vec::new()),
                 pending_signals: Mutex::new(Vec::new()),
                 relay: OnceCell::new(),
+                line: OnceCell::new(),
+                health,
+                acceleration_structure_fence: Mutex::new(AccelerationFence::new(
+                    acceleration_structure_fence,
+                )),
             }),
             timestamp_period,
             icb: None,
@@ -663,6 +668,105 @@ impl Queue {
         self.shared.pending_signals.lock().push((event, value));
     }
 
+    /// From now on a thread of the queue commits what is submitted, in the same order, and waits where one command buffer has
+    /// to end before the next ([`gate`]). A submission returns at once. Cannot be undone. `false`: there is no such thread.
+    /// ThreeRT patch.
+    pub fn start_line(&self) -> bool {
+        self.shared
+            .line
+            .get_or_try_init(|| {
+                line::Line::start(&self.shared.health, |step| autoreleasepool(|_| step())).ok_or(())
+            })
+            .is_ok()
+    }
+
+    /// Whether so many command buffers are recorded and not submitted that they should be submitted before more are
+    /// recorded: Metal makes no more than so many, and then the device is lost.
+    pub fn is_crowded(&self) -> bool {
+        self.shared
+            .command_buffer_created_not_submitted
+            .is_crowded(slots::limits())
+    }
+
+    pub fn has_line(&self) -> bool {
+        self.shared.line.get().is_some()
+    }
+
+    /// The renderer begins a frame that may trace, and has seen `failures` ([`fault::GpuFaults::failures`]). What it recorded
+    /// before a later one is withheld. Only with a [line](Self::start_line).
+    pub fn allow_rays(&self, failures: u64) {
+        if let Some(line) = self.shared.line.get() {
+            line.push(move |standing| standing.allow(failures));
+        }
+    }
+
+    /// Between the submission that builds a scene and the first one that traces it: the rays go once everything before them
+    /// has left the GPU, no failure came to those the renderer has seen, and `whole` finds every shape fit to be traced.
+    /// Otherwise all rays are left out until the renderer has learnt of it. `whole` runs on the thread of the queue, and may
+    /// read what the GPU wrote. Only with a [line](Self::start_line).
+    pub fn confirm_rays(
+        &self,
+        failures: u64,
+        built: Built,
+        whole: impl FnOnce() -> bool + Send + 'static,
+    ) {
+        let Some(line) = self.shared.line.get() else {
+            return;
+        };
+        let health = Arc::clone(&self.shared.health);
+        line.push(move |standing| {
+            if !health.drain_committed() {
+                return standing.spoil();
+            }
+            let found = health.failures();
+            let go = standing.confirm(failures, found, built, whole);
+            if !go {
+                log::warn!("Metal: the rays of build {built:?} are left out, the image before stays");
+                #[cfg(feature = "fault-injection")]
+                std::eprintln!(
+                    "[gpu-fault] no ray through scene {} of build {}: {}",
+                    built.scene,
+                    built.number,
+                    if found == failures {
+                        "a shape is broken"
+                    } else {
+                        "a failure came before it"
+                    }
+                );
+            }
+        });
+    }
+
+    /// A frame is recorded. From now on [`Self::wait_frames`] counts it. [`Self::end_frame`] has to follow.
+    pub fn expect_frame(&self) {
+        if self.has_line() {
+            self.shared.health.expect_frame();
+        }
+    }
+
+    /// Everything of a frame has been submitted, and its image presented. `_text` ends its line in the log of a build for
+    /// tests. Only with a [line](Self::start_line).
+    pub fn end_frame(&self, _text: String) {
+        if let Some(line) = self.shared.line.get() {
+            line.end_frame(move |_standing| {
+                #[cfg(feature = "fault-injection")]
+                {
+                    if !_standing.is_whole() {
+                        std::eprintln!("[gpu-fault] the image of a frame is not shown");
+                    }
+                    end_frame(_text);
+                }
+            });
+        }
+    }
+
+    /// Waits until the GPU is done with all but `most` of the frames that [`Self::expect_frame`] counted.
+    pub fn wait_frames(&self, most: u64) {
+        if self.has_line() {
+            let _ = self.shared.health.wait_frames(most);
+        }
+    }
+
     /// Remove `event` from the pending signal list if it is still present.
     /// Returns `true` if it was found and removed.
     pub fn remove_signal_event(&self, event: &ProtocolObject<dyn MTLSharedEvent>) -> bool {
@@ -705,10 +809,387 @@ pub struct QueueShared {
     // (In a few places we call `.commandBuffer{,WithUnretainedReferences}` directly
     // to create command buffers for internal purposes. In those cases we always
     // commit the buffer immediately, so we don't adjust the counter for them.)
-    command_buffer_created_not_submitted: atomic::AtomicUsize,
+    command_buffer_created_not_submitted: slots::Slots,
     pending_waits: PendingEvents,
     pending_signals: PendingEvents,
     relay: OnceCell<Relay>,
+    /// Set by [`Queue::start_line`]: then everything is committed there.
+    line: OnceCell<line::Line>,
+    /// Shared with the device this queue was opened with. A queue wrapped from
+    /// a raw handle has its own; its submissions count for the device of their
+    /// fence.
+    health: Arc<fault::Health>,
+    /// Orders everything that builds, copies or traces acceleration structures.
+    ///
+    /// Metal tracks hazards only between resources that are bound directly. A
+    /// TLAS reaches its BLASes indirectly, and the residency set that makes
+    /// them resident does not track hazards:
+    /// <https://developer.apple.com/documentation/metal/mtlresidencyset>,
+    /// <https://developer.apple.com/documentation/metal/resource-synchronization>.
+    ///
+    /// Each encoder waits for the fence before its first such command and
+    /// updates it at its end, never the other way round within one encoder:
+    /// <https://developer.apple.com/documentation/metal/synchronizing-passes-with-a-fence>.
+    ///
+    /// An encoder keeps the one it began with, see [`AccelerationFence`].
+    acceleration_structure_fence: Mutex<AccelerationFence>,
+}
+
+/// The fence for everything recorded since the last failure.
+///
+/// A command buffer that was stopped or withheld may never have updated its
+/// fence, and nothing says that a later one would not wait for that for ever.
+/// So each failure retires the fence. [`gate::Gate`] withholds the command
+/// buffers that were recorded with a retired one. The new one says nothing
+/// about them, but the first submission after a failure waits until the queue
+/// is empty ([`fault::Health::settle`]).
+#[derive(Debug)]
+struct AccelerationFence {
+    /// `None` where the device could not make one
+    raw: Option<Retained<ProtocolObject<dyn MTLFence>>>,
+    /// [`fault::GpuFaults::failures`] when it was made
+    since: u64,
+}
+
+impl AccelerationFence {
+    fn new(raw: Option<Retained<ProtocolObject<dyn MTLFence>>>) -> Self {
+        Self { raw, since: 0 }
+    }
+
+    /// The fence for a command buffer that begins when the device has counted
+    /// `failures`.
+    fn current(
+        &mut self,
+        queue: &ProtocolObject<dyn MTLCommandQueue>,
+        failures: u64,
+    ) -> (Option<Retained<ProtocolObject<dyn MTLFence>>>, u64) {
+        // (Another thread may have read an older count.)
+        if failures > self.since {
+            *self = Self {
+                raw: queue.device().newFence(),
+                since: failures,
+            };
+        }
+        (self.raw.clone(), self.since)
+    }
+}
+
+type FenceSync = (wgpu_sync::CondvarMutex<crate::FenceValue>, Condvar);
+
+#[cfg(feature = "fault-injection")]
+use fault_injection::Injected;
+#[cfg(feature = "fault-injection")]
+pub use frame_log::end_frame;
+/// Without the feature `fault-injection` there is nothing to inject.
+#[cfg(not(feature = "fault-injection"))]
+#[derive(Clone, Copy, Debug)]
+enum Injected {}
+/// Commits `raw` unless the device is lost. Every command buffer goes to the
+/// GPU through here, so that none can fail unseen.
+///
+/// `signal` is the fence value `raw` completes. It is set after the failure is
+/// recorded: whoever waits for the value finds out how the work ended.
+///
+/// `note` says what it does. A build for tests logs it, and may replace the
+/// result.
+fn commit(
+    raw: &ProtocolObject<dyn MTLCommandBuffer>,
+    health: &Arc<fault::Health>,
+    signal: Option<(&Arc<FenceSync>, crate::FenceValue)>,
+    note: &gate::Note,
+) -> Result<(), crate::DeviceError> {
+    #[cfg(feature = "fault-injection")]
+    let (injected, ticket) = (fault_injection::next(note), frame_log::commit(note.clone()));
+    #[cfg(not(feature = "fault-injection"))]
+    let injected = None;
+    let on_completed = {
+        let health = Arc::clone(health);
+        let pass = note.pass.clone().filter(|_| note.is_heavy());
+        let signal = signal.map(|(sync, value)| (Arc::clone(sync), value));
+        block2::RcBlock::new(move |raw: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            #[cfg(feature = "fault-injection")]
+            if injected == Some(Injected::Silent) {
+                return;
+            }
+            #[cfg(feature = "fault-injection")]
+            log_completion(unsafe { raw.as_ref() }, &ticket, injected);
+            record_completion(unsafe { raw.as_ref() }, &health, &pass, injected);
+            if let Some((ref sync, signal_value)) = signal {
+                let mut value = sync.0.lock();
+                *value = (*value).max(signal_value);
+                drop(value);
+                sync.1.notify_all();
+            }
+        })
+    };
+    unsafe { raw.addCompletedHandler(block2::RcBlock::as_ptr(&on_completed)) };
+    if !health.admit() {
+        return Err(crate::DeviceError::Lost);
+    }
+    raw.commit();
+    Ok(())
+}
+
+/// A command buffer on its way to the GPU
+struct Order {
+    raw: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    note: gate::Note,
+    /// Only for one of the caller's
+    slot: Option<Arc<slots::Slot>>,
+}
+
+fn no_command_buffer(health: &fault::Health) -> crate::DeviceError {
+    health.say_lost("Metal makes no command buffer");
+    crate::DeviceError::Lost
+}
+
+/// Everything one submission commits
+struct Orders {
+    list: Vec<Order>,
+    /// One more, for the signals alone
+    extra: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+    sync: Arc<FenceSync>,
+    value: crate::FenceValue,
+}
+
+impl Drop for Orders {
+    /// The thread of the queue is done with them. One that it did not commit goes with its owner.
+    fn drop(&mut self) {
+        for slot in self.list.iter().filter_map(|order| order.slot.as_ref()) {
+            slot.leave();
+        }
+    }
+}
+
+// Command buffers may be committed on another thread than the one that encoded them.
+unsafe impl Send for Orders {}
+
+/// Waits after a failure, see [`fault::Health::settle`]. `false`: the device is lost.
+fn settle(health: &fault::Health) -> bool {
+    #[cfg(feature = "fault-injection")]
+    let waiting = health
+        .is_unsettled()
+        .then(|| (health.faults().in_flight, std::time::Instant::now()));
+    let settled = health.settle();
+    #[cfg(feature = "fault-injection")]
+    if let (true, Some((count, since))) = (settled, waiting) {
+        let time = since.elapsed();
+        std::eprintln!("[gpu-fault] the queue is empty, {count} command buffers after {time:?}");
+    }
+    #[cfg(feature = "fault-injection")]
+    if !settled {
+        std::eprintln!(
+            "[gpu-fault] refused a submission: {:?}",
+            health.faults()
+        );
+    }
+    settled
+}
+
+impl Orders {
+    /// Commits them, the heavy ones one at a time. `Err`: the device is lost, and those before may still run.
+    fn send(
+        self,
+        health: &Arc<fault::Health>,
+        standing: &mut gate::Standing,
+    ) -> Result<(), crate::DeviceError> {
+        let signal = Some((&self.sync, self.value));
+        let mut gate = gate::Gate::default();
+        let mut held = 0_u32;
+        for (index, order) in self.list.iter().enumerate() {
+            let carries = self.extra.is_none() && index + 1 == self.list.len();
+            let failures = health.failures();
+            match standing.fate(&order.note, failures) {
+                gate::Fate::Commit => {
+                    if !gate.admits(&order.note, failures) {
+                        continue;
+                    }
+                }
+                gate::Fate::Withhold => {
+                    gate.refuse();
+                    continue;
+                }
+                gate::Fate::Hold => {
+                    held += 1;
+                    continue;
+                }
+            }
+            commit(
+                &order.raw,
+                health,
+                signal.filter(|_| carries),
+                &order.note,
+            )?;
+            // It moves from the "created but not yet submitted" bucket into the
+            // submitted set. A withheld one leaves it when it is dropped.
+            if let Some(slot) = &order.slot {
+                slot.release();
+            }
+            // The next heavy one needs to know how this one ended.
+            if order.note.is_heavy() {
+                if !health.drain_committed() {
+                    return Err(crate::DeviceError::Lost);
+                }
+                if health.failures() != failures {
+                    standing.spoil();
+                }
+            }
+        }
+        if gate.withheld() > 0 {
+            log::warn!(
+                "Metal: withheld {} command buffers that build or trace acceleration structures, \
+                 after one failed",
+                gate.withheld()
+            );
+            standing.spoil();
+            health.withhold(gate.withheld());
+        }
+        #[cfg(feature = "fault-injection")]
+        if gate.withheld() + held > 0 {
+            std::eprintln!(
+                "[gpu-fault] not committed: {} after a failure, {held} with rays through a broken shape",
+                gate.withheld()
+            );
+            frame_log::withhold(gate.withheld() + held);
+        }
+        #[cfg(not(feature = "fault-injection"))]
+        let _ = held;
+        if let Some(raw) = &self.extra {
+            commit(raw, health, signal, &gate::Note::default())?;
+        }
+        Ok(())
+    }
+}
+
+/// The command buffer that shows an image
+struct Showing {
+    command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    texture: SurfaceTexture,
+    min_secs: Option<f64>,
+}
+
+unsafe impl Send for Showing {}
+
+impl Showing {
+    fn send(self, health: &Arc<fault::Health>) {
+        let Self {
+            command_buffer,
+            texture,
+            min_secs,
+        } = self;
+        // https://developer.apple.com/documentation/quartzcore/cametallayer/1478157-presentswithtransaction?language=objc
+        if !texture.present_with_transaction {
+            match min_secs {
+                Some(dt) => {
+                    let _: () = unsafe {
+                        objc2::msg_send![
+                            &*command_buffer,
+                            presentDrawable: &*texture.drawable,
+                            afterMinimumDuration: dt
+                        ]
+                    };
+                }
+                None => command_buffer.presentDrawable(&texture.drawable),
+            }
+        }
+
+        // The next submission or poll reports the loss.
+        if commit(&command_buffer, health, None, &gate::Note::default()).is_err() {
+            return;
+        }
+
+        if texture.present_with_transaction {
+            command_buffer.waitUntilScheduled();
+            match min_secs {
+                Some(dt) => {
+                    let _: () = unsafe {
+                        objc2::msg_send![&*texture.drawable, presentAfterMinimumDuration: dt]
+                    };
+                }
+                None => texture.drawable.present(),
+            }
+        }
+    }
+}
+
+#[cfg(feature = "fault-injection")]
+fn log_completion(
+    raw: &ProtocolObject<dyn MTLCommandBuffer>,
+    ticket: &frame_log::Ticket,
+    injected: Option<Injected>,
+) {
+    let failure = match injected {
+        Some(injected) => Some(std::format!("pretended {injected:?}")),
+        None => raw
+            .error()
+            .map(|error| error.localizedDescription().to_string()),
+    };
+    let time = (raw.GPUStartTime(), raw.GPUEndTime());
+    frame_log::finish(ticket, time, failure.as_deref());
+}
+
+fn record_completion(
+    raw: &ProtocolObject<dyn MTLCommandBuffer>,
+    health: &fault::Health,
+    pass: &Option<String>,
+    injected: Option<Injected>,
+) {
+    // Zero where the system does not tell.
+    let (start, end) = if available!(macos = 10.15, ios = 10.3, tvos = 10.2, visionos = 1.0) {
+        (raw.GPUStartTime(), raw.GPUEndTime())
+    } else {
+        (0.0, 0.0)
+    };
+    busy::add(start, end);
+
+    #[cfg(feature = "fault-injection")]
+    if let Some(injected) = injected {
+        let (outcome, ran, text) = match injected.error() {
+            Some((code, text)) => (
+                fault::classify(false, fault::METAL_DOMAIN, code, text),
+                core::time::Duration::ZERO,
+                text,
+            ),
+            None => (fault::Outcome::Completed, fault::SLOW * 2, ""),
+        };
+        health.finish(outcome, ran, text);
+        return;
+    }
+    #[cfg(not(feature = "fault-injection"))]
+    let _ = injected;
+
+    let label = || raw.label().map(|label| label.to_string());
+    let ran = (end - start).max(0.0);
+    let time = core::time::Duration::try_from_secs_f64(ran).unwrap_or_default();
+    if raw.status() == MTLCommandBufferStatus::Completed {
+        if time > fault::SLOW {
+            log::warn!("Metal: {:?} kept the GPU for {ran:.2} s", label());
+        }
+        if let Some(pass) = pass {
+            health.time(pass.clone(), time);
+        }
+        health.finish(fault::Outcome::Completed, time, "");
+        return;
+    }
+    let (domain, code, description) = match raw.error() {
+        Some(error) => (
+            error.domain().to_string(),
+            error.code(),
+            error.localizedDescription().to_string(),
+        ),
+        None => (
+            String::new(),
+            0,
+            String::from("the command buffer failed without an error"),
+        ),
+    };
+    let outcome = fault::classify(false, &domain, code, &description);
+    let label = label();
+    if health.finish(outcome, time, &description) {
+        log::error!("Metal: the device is lost after {label:?}: {description} ({domain} {code})");
+    } else {
+        log::warn!("Metal: {outcome:?} {label:?}: {description} ({domain} {code})");
+    }
 }
 
 #[derive(Debug)]
@@ -720,6 +1201,7 @@ pub struct Device {
     /// Set up when the device is opened; `None` when multi-draws keep the
     /// per-draw loop. See [`icb::IcbContext::new`].
     icb: Option<Arc<icb::IcbContext>>,
+    health: Arc<fault::Health>,
 }
 
 #[derive(Debug)]
@@ -773,14 +1255,27 @@ impl crate::Queue for Queue {
         if let Some(ref icb) = self.icb {
             icb.release_idle();
         }
-        autoreleasepool(|_| {
+        let health = &signal_fence.health;
+        let line = self.shared.line.get();
+        // The thread of the queue does this before it commits anything.
+        let ready = match line {
+            Some(_) => !health.is_lost(),
+            None => settle(health),
+        };
+        if !ready {
+            return Err(crate::DeviceError::Lost);
+        }
+        signal_fence
+            .submitted
+            .fetch_max(signal_value, atomic::Ordering::AcqRel);
+        let orders = autoreleasepool(|_| {
             // Those without commands have no command buffer, and some share that of an earlier one.
-            let recorded: Vec<_> = command_buffers
+            let recorded: Vec<&CommandBuffer> = command_buffers
                 .iter()
-                .filter(|c| !c.continued)
-                .filter_map(|c| c.raw.clone())
+                .copied()
+                .filter(|c| !c.continued && c.raw.is_some())
                 .collect();
-
+            let mut list = Vec::with_capacity(recorded.len() + 1);
             // Drain caller-staged waits onto a dedicated command buffer
             // committed before the user CBs.
             //
@@ -815,7 +1310,7 @@ impl crate::Queue for Queue {
                         .shared
                         .raw
                         .commandBufferWithUnretainedReferences()
-                        .ok_or(crate::DeviceError::Lost)?;
+                        .ok_or_else(|| no_command_buffer(health))?;
                     wait_cb.setLabel(Some(ns_string!("(wgpu internal) Wait")));
                     for (event, value) in waits.drain(..) {
                         wait_cb.encodeWaitForEvent_value(event.as_ref(), value);
@@ -826,33 +1321,34 @@ impl crate::Queue for Queue {
                             .fetch_add(1, atomic::Ordering::AcqRel);
                         wait_cb.encodeSignalEvent_value(relay.event.as_ref(), release);
                     }
-                    wait_cb.commit();
+                    if line.is_some() {
+                        list.push(Order {
+                            raw: wait_cb,
+                            note: gate::Note::default(),
+                            slot: None,
+                        });
+                    } else if let Err(e) = commit(&wait_cb, health, None, &gate::Note::default()) {
+                        // The caller releases what those before it use.
+                        health.land();
+                        return Err(e);
+                    }
                 }
             }
 
+            let last = recorded.last().copied();
+            let apart = gate::signals_apart(last.map(|last| &last.note));
             let extra_command_buffer = {
-                let fence_sync = Arc::clone(&signal_fence.sync);
-                let block = block2::RcBlock::new(move |_cmd_buf| {
-                    let mut value = fence_sync.0.lock();
-                    *value = (*value).max(signal_value);
-                    drop(value);
-                    fence_sync.1.notify_all();
-                });
-
-                let raw = match recorded.last() {
-                    Some(raw) => raw.clone(),
-                    None => {
-                        // We do not bother adjusting `command_buffer_created_not_submitted`
-                        // because we immediately commit this buffer.
-                        self.shared
-                            .raw
-                            .commandBufferWithUnretainedReferences()
-                            .ok_or(crate::DeviceError::Lost)?
-                    }
+                let raw = match last {
+                    Some(cmd_buf) if !apart => cmd_buf.raw.clone().unwrap(),
+                    // We do not bother adjusting `command_buffer_created_not_submitted`
+                    // because we immediately commit this buffer.
+                    _ => self
+                        .shared
+                        .raw
+                        .commandBufferWithUnretainedReferences()
+                        .ok_or_else(|| no_command_buffer(health))?,
                 };
                 raw.setLabel(Some(ns_string!("(wgpu internal) Signal")));
-                busy::watch(&recorded);
-                unsafe { raw.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
 
                 if let Some(shared_event) = &signal_fence.shared_event {
                     raw.encodeSignalEvent_value(shared_event.as_ref(), signal_value);
@@ -868,31 +1364,42 @@ impl crate::Queue for Queue {
                 }
 
                 // only return an extra one if it's extra
-                match recorded.last() {
-                    Some(_) => None,
-                    None => Some(raw),
-                }
+                apart.then_some(raw)
             };
 
-            let count = recorded.len();
-            for raw in &recorded {
-                raw.commit();
+            list.extend(recorded.iter().map(|cmd_buffer| Order {
+                raw: cmd_buffer.raw.clone().unwrap(),
+                note: cmd_buffer.note.clone(),
+                slot: cmd_buffer.slot.clone(),
+            }));
+            Ok(Orders {
+                list,
+                extra: extra_command_buffer,
+                sync: Arc::clone(&signal_fence.sync),
+                value: signal_value,
+            })
+        })?;
+        match line {
+            Some(line) => {
+                for slot in orders.list.iter().filter_map(|order| order.slot.as_ref()) {
+                    slot.stand();
+                }
+                let health = Arc::clone(health);
+                line.push(move |standing| {
+                    // The next submission or poll reports the loss.
+                    if settle(&health) {
+                        let _ = orders.send(&health, standing);
+                    }
+                });
+                Ok(())
             }
-            if count > 0 {
-                // They move from the "created but not yet submitted" bucket
-                // into the submitted set, so update the counter.
-                let previous = self
-                    .shared
-                    .command_buffer_created_not_submitted
-                    .fetch_sub(count, atomic::Ordering::AcqRel);
-                debug_assert!(previous >= count);
-            }
-
-            if let Some(raw) = extra_command_buffer {
-                raw.commit();
-            }
-            Ok(())
-        })
+            None => autoreleasepool(|_| {
+                orders
+                    .send(health, &mut gate::Standing::default())
+                    // The caller releases what those before it use.
+                    .inspect_err(|_| health.land())
+            }),
+        }
     }
     unsafe fn present(
         &self,
@@ -915,39 +1422,39 @@ impl crate::Queue for Queue {
                 && d > 0.0
                 && objc2::available!(macos = 10.15.4, ios = 10.3, tvos = 10.2, visionos = 1.0)
         });
+        // The next submission or poll reports the loss. A surface error here
+        // would reach the page as one of its own.
+        if self.shared.health.is_lost() {
+            return Ok(());
+        }
         autoreleasepool(|_| {
             // We do not bother adjusting `command_buffer_created_not_submitted`
             // because we immediately commit this buffer.
             let command_buffer = self.shared.raw.commandBuffer().unwrap();
             command_buffer.setLabel(Some(ns_string!("(wgpu internal) Present")));
 
-            // https://developer.apple.com/documentation/quartzcore/cametallayer/1478157-presentswithtransaction?language=objc
-            if !texture.present_with_transaction {
-                match min_secs {
-                    Some(dt) => {
-                        let _: () = unsafe {
-                            objc2::msg_send![
-                                &*command_buffer,
-                                presentDrawable: &*texture.drawable,
-                                afterMinimumDuration: dt
-                            ]
-                        };
-                    }
-                    None => command_buffer.presentDrawable(&texture.drawable),
+            let showing = Showing {
+                command_buffer,
+                texture,
+                min_secs,
+            };
+            let health = &self.shared.health;
+            match self.shared.line.get() {
+                Some(line) if !showing.texture.present_with_transaction => {
+                    let health = Arc::clone(health);
+                    // Without a part of its rays an image is not shown: the one before stays.
+                    line.push(move |standing| {
+                        if standing.is_whole() {
+                            showing.send(&health);
+                        }
+                    });
                 }
-            }
-
-            command_buffer.commit();
-
-            if texture.present_with_transaction {
-                command_buffer.waitUntilScheduled();
-                match min_secs {
-                    Some(dt) => {
-                        let _: () = unsafe {
-                            objc2::msg_send![&*texture.drawable, presentAfterMinimumDuration: dt]
-                        };
+                line => {
+                    // Such an image belongs to a change of the layer, on this thread.
+                    if line.is_some() && !health.drain() {
+                        return;
                     }
-                    None => texture.drawable.present(),
+                    showing.send(health);
                 }
             }
         });
@@ -959,13 +1466,24 @@ impl crate::Queue for Queue {
     }
 
     unsafe fn wait_for_idle(&self) -> Result<(), crate::DeviceError> {
-        autoreleasepool(|_| {
-            let command_buffer = self.shared.raw.commandBuffer().unwrap();
-            command_buffer.setLabel(Some(ns_string!("(wgpu internal) wait_for_idle")));
-            command_buffer.commit();
-            command_buffer.waitUntilCompleted();
-        });
-        Ok(())
+        let health = &self.shared.health;
+        if health.is_lost() {
+            return Err(crate::DeviceError::Lost);
+        }
+        if !self.has_line() {
+            autoreleasepool(|_| {
+                let command_buffer = self.shared.raw.commandBuffer().unwrap();
+                command_buffer.setLabel(Some(ns_string!("(wgpu internal) wait_for_idle")));
+                commit(&command_buffer, health, None, &gate::Note::default())
+                    .inspect_err(|_| health.land())
+            })?;
+        }
+        // `waitUntilCompleted` has no limit.
+        if health.drain() {
+            Ok(())
+        } else {
+            Err(crate::DeviceError::Lost)
+        }
     }
 }
 
@@ -1421,8 +1939,12 @@ unsafe impl Sync for QuerySet {}
 
 #[derive(Debug)]
 pub struct Fence {
-    sync: Arc<(wgpu_sync::CondvarMutex<crate::FenceValue>, Condvar)>,
+    sync: Arc<FenceSync>,
     shared_event: Option<Retained<ProtocolObject<dyn MTLSharedEvent>>>,
+    /// The highest value a submission was asked to signal
+    submitted: crate::AtomicFenceValue,
+    /// The health of the device this fence belongs to
+    health: Arc<fault::Health>,
 }
 
 impl crate::DynFence for Fence {}
@@ -1431,8 +1953,19 @@ unsafe impl Send for Fence {}
 unsafe impl Sync for Fence {}
 
 impl Fence {
-    fn get_latest(&self) -> crate::FenceValue {
-        *self.sync.0.lock()
+    /// The value the GPU reached. Once the loss of the device is reported,
+    /// all of its work counts as finished: nothing may wait for it any more.
+    fn latest(&self) -> Result<crate::FenceValue, crate::DeviceError> {
+        if self.health.is_lost() {
+            self.health.land();
+        }
+        if self.health.report_loss() {
+            return Err(crate::DeviceError::Lost);
+        }
+        if self.health.is_lost() {
+            return Ok(self.submitted.load(atomic::Ordering::Acquire));
+        }
+        Ok(*self.sync.0.lock())
     }
 
     pub fn raw_shared_event(&self) -> Option<&ProtocolObject<dyn MTLSharedEvent>> {
@@ -1461,6 +1994,11 @@ struct CommandState {
         Option<Retained<ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>>>,
     render: Option<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>>,
     compute: Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
+    /// The render stages of the open pass that wait for
+    /// [`QueueShared::acceleration_structure_fence`].
+    tracing_stages: MTLRenderStages,
+    /// Whether the open compute pass waits for it.
+    traces: bool,
     render_pipeline: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
     render_pipeline_icb: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
     raw_primitive_type: MTLPrimitiveType,
@@ -1512,6 +2050,8 @@ pub struct CommandEncoder {
     raw_cmd_buf: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     /// `raw_cmd_buf` is that of an earlier encoding: see [`continue_encoding`](crate::CommandEncoder::continue_encoding).
     continued: bool,
+    /// Of `raw_cmd_buf`, among those not submitted yet
+    slot: Option<Arc<slots::Slot>>,
     state: CommandState,
     temp: Temp,
     counters: Arc<wgt::HalCounters>,
@@ -1527,6 +2067,11 @@ pub struct CommandEncoder {
     deferred_multi_draw_resources: Vec<icb::IcbExecutionResources>,
     /// The device's ICB lowering state; see [`Device::icb`].
     icb: Option<Arc<icb::IcbContext>>,
+    /// The device's, which counts the failures of its submissions
+    health: Arc<fault::Health>,
+    /// The queue's fence when this command buffer began
+    acceleration_structure_fence: Option<Retained<ProtocolObject<dyn MTLFence>>>,
+    note: gate::Note,
 }
 
 impl fmt::Debug for CommandEncoder {
@@ -1546,10 +2091,12 @@ pub struct CommandBuffer {
     raw: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     /// `raw` is that of an earlier `CommandBuffer`, which stands for both.
     continued: bool,
-    queue_shared: Arc<QueueShared>,
+    /// Given back when this is committed or, after `raw`, dropped
+    slot: Option<Arc<slots::Slot>>,
     /// Keeps ICBs and their argument buffers alive for the lifetime of this
     /// command buffer even when Metal is not retaining encoded references.
     _icb_resources: Vec<icb::IcbExecutionResources>,
+    note: gate::Note,
 }
 
 impl crate::DynCommandBuffer for CommandBuffer {}

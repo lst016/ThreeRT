@@ -63,7 +63,7 @@ export class ShadowMask {
     const chroma = view.import("shadow colour", this.tints);
     if (!expands) return { rays: { chroma }, expansion: { chroma } };
     const traced = view.graph.createTexture({
-      name: "traced shadow colour", width: stats.rayWidth, height: stats.rayHeight, layers, format: "rgba8unorm",
+      name: "traced shadow colour", width: stats.shadowRayWidth, height: stats.shadowRayHeight, layers, format: "rgba8unorm",
     });
     return { rays: { chroma: traced }, expansion: { chroma, chromaIn: traced } };
   }

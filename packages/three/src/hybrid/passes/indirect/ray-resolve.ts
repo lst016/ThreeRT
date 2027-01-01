@@ -5,13 +5,13 @@ import { cellGroup, rayCellsWGSL } from "../../shared/ray-cells.ts";
 import { lightRangeWGSL } from "../reflections/reflection-filter.ts";
 import { slotsWGSL, viewLayers } from "../../shared/shadow-channels.ts";
 import { unrolled } from "../../shared/unrolled.ts";
-import type { ViewProgram } from "../../shared/program.ts";
+import { coarseOcclusion, type ViewProgram } from "../../shared/program.ts";
 import { filteredHere } from "../../shared/signals.ts";
 
 /** Expands the rays of a grid to the pixels, along the surfaces they were traced on. */
 export function resolveWGSL(view: ViewProgram) {
   const { grid, colored, lightSlots, diffuseRays, filterIrradiance, guide, screenProbes: probes, interleavedAO, interleavedGI } = view;
-  const { reflectionDenoising: filterReflections } = view, bounce = !!view.paths;
+  const { reflectionDenoising: filterReflections } = view, bounce = !!view.paths, coarse = coarseOcclusion(view);
   // Adds the shadows in a ray cell to those of the pixel. Nearly all cells have the same lights.
   const addShadows = (near: string) => `var alike = true;
       ${unrolled("i", viewLayers(lightSlots), `
@@ -22,19 +22,19 @@ export function resolveWGSL(view: ViewProgram) {
         support[i] += vec4f(part);
       `)}${colored ? `
       if (alike) {
-        for (var slot = 0u; slot < used; slot++) { colors[slot] += textureLoad(chromaIn, q / stride, slot, 0) * w; }
+        for (var slot = 0u; slot < used; slot++) { colors[slot] += textureLoad(chromaIn, q / shadowStride, slot, 0) * w; }
       }` : ""}`;
   // For those that do not: what they have of these lights is in other channels.
   const addOthers = `for (var i = 0u; i < LAYERS; i++) {
         if (there[i] == lights[i]) { continue; }
-        let shadows = shadowsOf(lights[i], i, there, raw, q / stride);
+        let shadows = shadowsOf(lights[i], i, there, raw, q / shadowStride);
         sums[i] += shadows.value * shadows.known * w;
         support[i] += shadows.known * w;
       }${colored ? `
       for (var slot = 0u; slot < used; slot++) {
         let light = lightIn(lights, slotChannel(slot));
         for (var other = 0u; other < SLOTS; other++) {
-          if (lightIn(there, slotChannel(other)) == light) { colors[slot] += textureLoad(chromaIn, q / stride, other, 0) * w; break; }
+          if (lightIn(there, slotChannel(other)) == light) { colors[slot] += textureLoad(chromaIn, q / shadowStride, other, 0) * w; break; }
         }
       }` : ""}`;
 
@@ -42,7 +42,8 @@ export function resolveWGSL(view: ViewProgram) {
     const shadows = grid.shadow === step;
     const indirect = diffuseRays && grid.diffuse === step;
     const reflections = bounce && grid.reflection === step;
-    return shadows || indirect || reflections ? { shadows, indirect, reflections } : undefined;
+    const open = coarse && grid.occlusion === step;
+    return shadows || indirect || reflections || open ? { shadows, indirect, reflections, open } : undefined;
   };
   const radius = (step: 1 | 2) => step === 1 && !filteredHere(view.denoiser) ? 0 : interleavedAO ? 1 : view.raySpread ?? 2;
   const cells = (step: 1 | 2) => {
@@ -52,8 +53,8 @@ export function resolveWGSL(view: ViewProgram) {
   const steps = ([1, 2] as const).filter(signals);
   /** Nobody looks at the cells of such a grid where no reflection ray is in reach. */
   const onlyReflections = (step: 1 | 2) => {
-    const { shadows, indirect } = signals(step)!;
-    return !shadows && !indirect;
+    const { shadows, indirect, open } = signals(step)!;
+    return !shadows && !indirect && !open;
   };
 
   // Share the plane and normal tests across signals on the same grid. In a
@@ -62,7 +63,9 @@ export function resolveWGSL(view: ViewProgram) {
   const taps = (step: 1 | 2) => {
     const here = signals(step);
     if (!here) return "";
-    const { shadows: mask, indirect: gi, reflections: spec } = here;
+    const { shadows: mask, indirect: gi, reflections: spec, open } = here;
+    // Most of the picture is all lit or all in shadow. An average of equal values needs no weights.
+    const alone = step === 1 && mask && !gi && !spec && !open && !lightSlots && filteredHere(view.denoiser) && (coarse || !view.occlusion);
     // At full rate every pixel has a ray of its own.
     const besides = (away: string) => step === 2 ? ` + otherSurface(${away})` : "";
     const sums = gi && !filterIrradiance;
@@ -76,6 +79,24 @@ export function resolveWGSL(view: ViewProgram) {
   var others = 0u;` : ""}
   const radius${step} = ${radius(step)}i;
   let place${step} = vec2i(thread.xy) / ${step}i + radius${step};
+  ${alone ? `var even = true;
+  let shade = cells${step}[place${step}.y * SIDE${step} + place${step}.x].shadows[0];
+  const side${step} = 2 * radius${step} + 1;
+  for (var i = 0; even && i < side${step} * side${step}; i++) {
+    let ox = i % side${step} - radius${step};
+    let oy = i / side${step} - radius${step};
+    let near = &cells${step}[(place${step}.y + oy) * SIDE${step} + place${step}.x + ox];
+    even = (*near).width < 0.0 || (*near).shadows[0] == shade;${colored ? `
+    let tap = clamp(p + vec2i(ox, oy), vec2i(0), vec2i(size) - 1);
+    for (var slot = 0u; slot < used; slot++) {
+      even = even && all(textureLoad(chromaIn, tap, slot, 0) == textureLoad(chromaIn, p, slot, 0));
+    }` : ""}
+  }
+  if (even) {
+    sums[0] = unpack4x8unorm(shade);
+    support[0] = vec4f(1);${colored ? `
+    for (var slot = 0u; slot < used; slot++) { colors[slot] = textureLoad(chromaIn, p, slot, 0); }` : ""}
+  } else {` : ""}
   for (var y = -radius${step}; y <= radius${step}${onlyReflections(step) ? ` && ${seen}` : ""}; y++) {
     for (var x = -radius${step}; x <= radius${step}; x++) {
       let logical = p / ${step}i + vec2i(x,y);
@@ -90,6 +111,7 @@ export function resolveWGSL(view: ViewProgram) {
       let area = exp2(-0.25 * r2);
       let w = area * sameSurface(plane, similarity)${besides("deltaPixel")};${sums ? `
       total += w;` : ""}
+      ${open ? "openness += vec2f(textureLoad(occlusionIn, tile, 0).r, 1.0) * w;" : ""}
       ${mask ? `${addShadows(near)}${lightSlots ? `
       others |= u32(!alike) << u32((y + radius${step}) * (2 * radius${step} + 1) + x + radius${step});` : ""}` : ""}
       ${gi ? filterIrradiance ? `// A clamped border must not count one ray as multiple witnesses.
@@ -112,7 +134,7 @@ ${filterReflections ? `      // A ray that was sent to a lamp is bright and coun
       specWeight += ws;
       hitWeight += select(0.0,ws,sample.w > 0.0);${gate ? "\n      }" : ""}` : ""}
     }
-  }${mask && lightSlots ? `
+  }${alone ? "}" : ""}${mask && lightSlots ? `
   // On their own, so that the loop above has no branches.
   for (; others != 0u; others &= others - 1u) {
     let i = i32(countTrailingZeros(others));
@@ -140,6 +162,7 @@ ${slotsWGSL(lightSlots, view.stillOcclusion)}
 ${probes ? probeLookupWGSL(view) : ""}
 ${filterReflections ? lightRangeWGSL : ""}
 ${interleavedAO ? sparseTapsWGSL(interleavedGI) : ""}
+${coarse ? "@group(0) var occlusionIn: texture_2d<f32>;" : ""}
 ${sameSurfaceWGSL}
 // What the four nearest cells count for whatever their surface is, so that no pixel is without light.
 fn otherSurface(away: vec2f) -> f32 {
@@ -181,6 +204,7 @@ fn resolve(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) grou
   let surface = unproject(p, size, z);
   let n = normalize(geometry.xyz);
   let slope = f32(size.y) / max(0.001, surface.w);
+  ${coarse ? "var openness = vec2f(0);" : ""}
   let lights = lightsNow(p);
   var sums: array<vec4f, LAYERS>;
   var support: array<vec4f, LAYERS>;
@@ -208,6 +232,7 @@ fn resolve(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) grou
   }` : ""}
   var masks = select(vec4f(1), sums[0] / max(support[0], vec4f(1e-6)), support[0] > vec4f(1e-4));
   ${interleavedAO ? occlusionTaps(interleavedGI) : ""}
+  ${coarse ? "if (openness.y > 1e-4) { masks.a = openness.x / openness.y; }" : ""}
   textureStore(visibility, p, 0u, masks);
   for (var i = 1u; i < LAYERS; i++) {
     textureStore(visibility, p, i, select(vec4f(1), sums[i] / max(support[i], vec4f(1e-6)), support[i] > vec4f(1e-4)));

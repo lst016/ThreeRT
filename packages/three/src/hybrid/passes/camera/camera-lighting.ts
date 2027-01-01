@@ -6,7 +6,7 @@ import type { LightVolume } from "../air/light-volume.ts";
 import type { VolumetricFog } from "../air/volumetric-fog.ts";
 import { directLights } from "../hits/highlights.ts";
 import type { LightLoops } from "./light-loop.ts";
-import type { DirectLight, LightWriter } from "../../tables/lights/lights.ts";
+import { raysAlone, type DirectLight, type LightWriter } from "../../tables/lights/lights.ts";
 import type { HitMedia } from "../../tables/materials/media.ts";
 import type { MeshletVelocity } from "../../view/draws/meshlet.ts";
 import { KeepLookup } from "../surfaces/overrides.ts";
@@ -194,7 +194,7 @@ export class CameraLighting {
     const poses = frame.velocity?.finish();
     const key = [
       original.version, frame.environment, this.setup.media.cameraCount, variant.volumetricFog, frame.glass, frame.air, variant.colored, variant.lightSlots,
-      variant.interleavedGI, variant.screenProbes, frame.coatsApart, routed, !!poses, frame.meshlets, frame.mixed, !!frame.specularAA, frame.directSpecular, ...lights.map(light => light.id),
+      variant.interleavedGI, variant.screenProbes, frame.coatsApart, routed, !!poses, frame.meshlets, frame.mixed, !!frame.specularAA, frame.directSpecular, ...lights.map(light => raysAlone(light) ? -light.id : light.id),
     ].join();
     const known = kinds.findIndex(kind => kind.original === original && kind.key === key);
     const kind = known < 0 ? { original, key, ...this.build(frame, this.setup.shadows ? lights.slice() : [], routed, !!poses) } : kinds[known];
@@ -262,9 +262,17 @@ export class CameraLighting {
       const m = b.material as THREE.Material & { receivedShadowNode?: (v: THREE.Node<"vec3">) => THREE.Node<"vec3"> };
       return typeof m.receivedShadowNode === "function" ? vec3(m.receivedShadowNode(factor)) : factor;
     };
-    const direct = { radius: writer.finiteLightSpecular ? writer.lampRadius : undefined, visible: directSpecular, filter: aa };
+    // Three has no shadow node for a light without a map. Its colour takes the traced shadow.
+    const rayShadow = lights.some(raysAlone) ? (b: Builder, light: THREE.Light) => {
+      const i = lights.indexOf(light as DirectLight);
+      if (i < 0 || !raysAlone(light as DirectLight) || !b.object.receiveShadow || !accepts(b)) return;
+      const slot = slots?.[i], traced = received(b, slot ? mask.ofPlace(slot, variant) : mask.ofLight(i, variant));
+      const energy = slot ? slot.lessThan(int(0)).select(vec3(1), traced) : traced;
+      return receiver ? receiver.select(energy, vec3(1)) : energy;
+    } : undefined;
+    const direct = { rayShadow, radius: writer.finiteLightSpecular ? writer.lampRadius : undefined, visible: directSpecular, filter: aa };
     // The light list of a material is where its lighting can change as a whole.
-    const lists = !!aa || !directSpecular || !!loops || direct.radius !== undefined || frame.glass || frame.air || frame.environment || sparse || !!variant.lightSlots;
+    const lists = !!aa || !!rayShadow || !directSpecular || !!loops || direct.radius !== undefined || frame.glass || frame.air || frame.environment || sparse || !!variant.lightSlots;
     const loop = loops && {
       of: (list: THREE.LightsNode) => loops.of(list),
       shadow: (b: Builder, slot: THREE.Node<"int">) => {

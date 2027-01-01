@@ -127,7 +127,8 @@ function gatherer(gpu?: GPUDevice) {
   };
   const draws = new SceneDraws(input);
   const params = ViewParams.create();
-  function frame(commit = true, viewCamera: T.Camera = camera) {
+  const last: { origins?: boolean } = {};
+  function frame(commit = true, viewCamera: T.Camera = camera, routed = false) {
     const stats = emptyStats();
     const view = draws.collect(scene, viewCamera, {
       stats,
@@ -136,12 +137,14 @@ function gatherer(gpu?: GPUDevice) {
       particles,
       lights: [],
       params,
+      routed,
       sky: null,
       glass: false,
       air: false,
       origins: false,
       vertexMotion: false,
     });
+    last.origins = view.origins;
     hits.layout(1 << 20);
     draws.submit(viewCamera, view);
     if (commit) draws.build();
@@ -149,8 +152,18 @@ function gatherer(gpu?: GPUDevice) {
     assert.equal(stats.reusedInstances, retained.length + direct.live - direct.changed);
     return { ...stats, air: view.air };
   }
-  return { uploads, scene, camera, frame, draws, params, hits, submitted, retained, ranges, motion, buffers, rays, input, updates, direct };
+  return { uploads, scene, camera, frame, draws, params, hits, submitted, retained, ranges, motion, buffers, rays, input, updates, direct, last };
 }
+
+test("rays that pass what stands for a surface need its number, whatever draws it", () => {
+  const { scene, frame, input, last } = fixture();
+  scene.add(new T.Mesh(new T.PlaneGeometry(), new T.MeshStandardMaterial()));
+  for (const leavesProxies of [undefined, false, true]) {
+    Object.assign(input, { leavesProxies });
+    frame();
+    assert.equal(last.origins, !!leavesProxies);
+  }
+});
 
 test("the light volume runs while the camera sees something that takes its light", () => {
   const { scene, camera, frame, draws } = fixture();
@@ -192,6 +205,23 @@ test("the parameters of a view have the sun with or without a shadow, and lose i
   assert.deepEqual([...params.sun.color], [0, 0, 0]);
 });
 
+test("a lamp whose shadow only rays find keeps a place for it while it has none", () => {
+  const { scene, camera, frame, draws } = fixture();
+  const sun = Object.assign(new T.DirectionalLight(), { castShadow: true }), lamp = new T.PointLight(0xffffff, 5);
+  scene.add(sun, lamp);
+  assert.equal(frame(true, camera, true).lights, 1);
+  assert.equal(draws.camera.shadowCandidates.length, 0);
+  lamp.userData.threeRTCastShadow = false;
+  assert.equal(frame(true, camera, true).lights, 1);
+  const waiting = [...draws.camera.shadowCandidates];
+  assert.ok(waiting.includes(lamp) && waiting.includes(sun));
+  lamp.userData.threeRTCastShadow = true;
+  assert.equal(frame(true, camera, true).lights, 2);
+  assert.deepEqual([...draws.camera.shadowCandidates], waiting);
+  assert.equal(lamp.castShadow, false);
+  draws.dispose();
+});
+
 test("retained scalar draws follow visibility, parents, layers, buffer replacement and failed frames", () => {
   const { scene, camera, frame, draws, submitted, motion, buffers } = fixture();
   const mesh = new T.Mesh(new T.PlaneGeometry(), new T.MeshStandardMaterial());
@@ -228,6 +258,23 @@ test("retained scalar draws follow visibility, parents, layers, buffer replaceme
   assert.equal(frame().reusedInstances, 1);
   parent.remove(mesh);
   assert.equal(frame().instances, 0);
+});
+
+test("a mesh whose corners all lie in one point is out of the rays until its positions are filled in", t => {
+  const said = t.mock.method(console, "warn", () => {});
+  const { scene, frame } = fixture();
+  const cape = new T.Mesh(new T.PlaneGeometry(1, 1, 12, 12), new T.MeshStandardMaterial()), whole = cape.geometry.getAttribute("position").array.slice();
+  cape.name = "cape";
+  const show = (values: ArrayLike<number>) => {
+    const at = cape.geometry.getAttribute("position");
+    (at.array as Float32Array).set(values);
+    at.needsUpdate = true;
+    return [1, 2, 3].map(() => frame().instances);
+  };
+  scene.add(cape, new T.Mesh(new T.BoxGeometry(), new T.MeshStandardMaterial()));
+  const none = new Float32Array(whole.length);
+  assert.deepEqual([show(none), show(whole), show(none), show(whole)], [[1, 1, 1], [2, 2, 2], [1, 1, 1], [2, 2, 2]]);
+  assert.deepEqual(said.mock.calls.map(({ arguments: [text] }) => text), ['ThreeRT: rays do not meet "cape": all of its corners lie in one point.'], "told once");
 });
 
 test("continuous motion, a stop and a singular transform recover the right retained slot", () => {
@@ -353,7 +400,7 @@ test("group changes invalidate the slot and each material retains its own histor
 
 /** Takes what a vertex pass asks of a device. */
 function vertexDevice(t: TestContext) {
-  const constants = { GPUBufferUsage: { STORAGE: 1, COPY_DST: 2, UNIFORM: 4 }, GPUShaderStage: { COMPUTE: 4 }, GPUTextureUsage: { TEXTURE_BINDING: 4 } };
+  const constants = { GPUBufferUsage: { STORAGE: 1, COPY_DST: 2, UNIFORM: 4, COPY_SRC: 8, MAP_READ: 16 }, GPUShaderStage: { COMPUTE: 4 }, GPUTextureUsage: { TEXTURE_BINDING: 4 }, GPUMapMode: { READ: 1 } };
   const missing = Object.entries(constants).filter(([name]) => !(name in globalThis));
   for (const [name, value] of missing) Object.defineProperty(globalThis, name, { value, configurable: true });
   const shaders: string[] = [];
@@ -373,10 +420,12 @@ function vertexDevice(t: TestContext) {
     },
     createCommandEncoder: () => ({
       beginComputePass: () => ({ setPipeline() {}, setBindGroup() {}, dispatchWorkgroups() {}, end() {} }),
+      clearBuffer() {},
+      copyBufferToBuffer() {},
       finish: () => ({}),
     }),
     createBuffer: ({ size, usage }: GPUBufferDescriptor) => {
-      const buffer = { size, destroy() { uniforms.delete(buffer); } } as GPUBuffer;
+      const buffer = { size, destroy() { uniforms.delete(buffer); }, mapState: "unmapped", mapAsync: () => new Promise(() => {}) } as unknown as GPUBuffer;
       if (usage & GPUBufferUsage.UNIFORM) uniforms.add(buffer);
       return buffer;
     },
@@ -396,7 +445,7 @@ function vertexDevice(t: TestContext) {
   return { device, shaders, uniforms, uploads, state };
 }
 
-function vertexFixture(t: TestContext) {
+function vertexFixture(t: TestContext, checked = false) {
   const { device, ...rest } = vertexDevice(t);
   const pass = new DeformationPass(
     device,
@@ -404,7 +453,9 @@ function vertexFixture(t: TestContext) {
     () => ({}) as GPUBuffer,
     () => {
       throw Error("no texture expected");
-    }
+    },
+    undefined,
+    checked
   );
   t.after(() => pass.dispose());
   return { pass, compute: () => runPasses(device, graph => pass.record(graph)), ...rest };
@@ -482,6 +533,45 @@ test("vertex bindings refresh per view, retain object callbacks and rebind named
   pass.begin(scene, camera, 4);
   pass.end();
   assert.equal(uniforms.size, 0);
+});
+
+test("only where a broken shape hangs the GPU are the corners of a vertex program checked", t => {
+  for (const checked of [false, true]) {
+    const { pass, compute, shaders } = vertexFixture(t, checked);
+    const material = new T.MeshStandardNodeMaterial(), mesh = new T.Mesh(new T.PlaneGeometry(), material);
+    pass.begin(new T.Scene(), new T.PerspectiveCamera(), 1);
+    pass.add(mesh, mesh.geometry, material, { name: "wave", code: "return vert.p;", helpers: "", params: () => new Array(32).fill(1),
+      inputs: { uv: false, normal: false, restPosition: false, restNormal: false, time: false } });
+    pass.end();
+    compute();
+    pass.askShapes();
+    // Elsewhere a vertex that is no number stays where it was, and the dispatches share no buffer that they write.
+    assert.equal(/checkedCorner|atomic|checks/.test(shaders[0]), checked);
+    assert.match(shaders[0], checked ? /let p = checkedCorner\(shape\.check,id\.x,made,current\);/ : /var p = position\(/);
+    assert.deepEqual(pass.brokenShapes(), []);
+  }
+});
+
+test("copies that a matrix of zeros puts into one point are counted, and named once if they are most of a mesh", t => {
+  const { pass } = vertexFixture(t), warnings: string[] = [];
+  t.mock.method(console, "warn", (text: string) => { warnings.push(text); });
+  const material = new T.MeshStandardNodeMaterial();
+  material.positionNode = positionLocal;
+  const flags = new T.InstancedMesh(new T.PlaneGeometry(1, 1, 9, 9), material, 200), scene = new T.Scene(), camera = new T.PerspectiveCamera();
+  flags.name = "flags";
+  const frame = (hidden: number) => {
+    for (let i = 0; i < flags.count; i++) flags.setMatrixAt(i, i < hidden ? new T.Matrix4().makeScale(0, 0, 0) : new T.Matrix4());
+    flags.instanceMatrix.needsUpdate = true;
+    pass.begin(scene, camera, 1);
+    pass.add(flags, flags.geometry, material, { name: "wave", code: "return vert.p;", helpers: "", params: () => new Array(32).fill(1),
+      inputs: { uv: false, normal: false, restPosition: false, restNormal: false, time: false } });
+    pass.end();
+    return pass.stackedCopies;
+  };
+  assert.deepEqual([frame(0), frame(90), warnings.length], [0, 90, 0]);
+  assert.deepEqual([frame(150), frame(160)], [150, 160]);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /150 of the 200 copies of "flags" have a matrix of zeros/);
 });
 
 test("growing placement buffers retains the material view and distinguishes explicit transforms", t => {
@@ -1467,6 +1557,97 @@ test("a custom instance pose is evaluated once for the ray and its direction pro
   assert.equal(data.emitterBounds[0], 1);
 });
 
+test("a mesh whose corners cannot be put in boxes stays out of the ray scene, and is named once", t => {
+  const warn = t.mock.method(console, "warn", () => undefined);
+  const { scene, frame, submitted } = fixture();
+  const mesh = (name: string, edit: (g: T.BufferGeometry) => void) => {
+    const g = new T.SphereGeometry(1, 12, 8), m = new T.Mesh(g, new T.MeshStandardMaterial());
+    m.name = name;
+    edit(g);
+    scene.add(m);
+    return m;
+  };
+  mesh("whole", () => undefined);
+  mesh("bank", g => g.attributes.position.setY(5, NaN));
+  mesh("point", g => (g.attributes.position.array as Float32Array).fill(2));
+  mesh("torn", g => g.index!.setX(7, 9999));
+  const emptied = mesh("emptied", g => { g.index!.array = new Uint16Array(0); });
+  // A quad drawn in one place on purpose is too small to do harm.
+  mesh("quad", g => { g.setIndex(null); g.setAttribute("position", new T.BufferAttribute(new Float32Array(18), 3)); });
+  frame();
+  assert.equal(submitted.length, 2);
+  frame();
+  const told = warn.mock.calls.map(c => String(c.arguments[0]));
+  assert.equal(told.length, 4);
+  for (const name of ["bank", "point", "torn", "emptied"]) assert.equal(told.filter(s => s.includes(`"${name}"`)).length, 1, name);
+  // Data that is written again brings a mesh back.
+  emptied.geometry.index!.array = new T.SphereGeometry(1, 12, 8).index!.array;
+  emptied.geometry.index!.needsUpdate = true;
+  assert.equal(frame().instances, 3);
+});
+
+test("only a mesh that rays meet has all its corners looked at, and it is looked at as soon as they do", t => {
+  const warn = t.mock.method(console, "warn", () => undefined);
+  const { scene, frame, submitted } = fixture();
+  const g = new T.SphereGeometry(1, 12, 8), p = g.attributes.position as T.BufferAttribute, index = g.index!;
+  index.setUsage(T.DynamicDrawUsage);
+  g.computeBoundingSphere();
+  let reads = 0;
+  const getX = p.getX.bind(p);
+  p.getX = i => { reads++; return getX(i); };
+  const indices = index.array;
+  index.array = new Proxy(indices, {
+    get(a, k) { if (typeof k === "string" && /^\d+$/.test(k)) reads++; const v = Reflect.get(a, k, a); return typeof v === "function" ? v.bind(a) : v; },
+  });
+  const trail = new T.Mesh(g, new T.MeshStandardMaterial({ transparent: true, depthWrite: false }));
+  trail.name = "trail";
+  scene.add(trail);
+  for (const traced of [false, "soon", true]) {
+    trail.userData.threeRTTraced = traced;
+    index.array = traced ? indices : index.array;
+    for (let i = 0; i < 3; i++) {
+      reads = 0;
+      p.needsUpdate = true;
+      frame();
+      if (traced) assert.ok(reads >= p.count);
+      else assert.equal(reads, 0);
+      assert.equal(submitted.length > 0, !!traced);
+    }
+  }
+  // Broken while only the camera drew it: no ray gets to see that.
+  trail.userData.threeRTTraced = false;
+  p.setY(5, NaN);
+  p.needsUpdate = true;
+  frame();
+  assert.equal(warn.mock.calls.length, 0);
+  trail.userData.threeRTTraced = true;
+  frame();
+  assert.equal(submitted.length, 0);
+  assert.equal(warn.mock.calls.length, 1);
+  p.setY(5, 0);
+  p.needsUpdate = true;
+  frame();
+  assert.equal(submitted.length, 1);
+});
+
+test("a copy with a matrix that is not finite is left out and told of once, one scaled to nothing silently", t => {
+  const warn = t.mock.method(console, "warn", () => undefined);
+  const { scene, frame } = fixture();
+  const inst = new T.InstancedMesh(new T.BoxGeometry(), new T.MeshStandardMaterial(), 4);
+  inst.name = "soldiers";
+  const m = new T.Matrix4();
+  for (let i = 0; i < 4; i++) inst.setMatrixAt(i, i === 1 ? m.makeScale(0, 0, 0) : m.makeTranslation(i, 0, 0));
+  scene.add(inst);
+  assert.equal(frame().instances, 3);
+  assert.equal(warn.mock.callCount(), 0);
+  inst.setMatrixAt(2, m.makeTranslation(NaN, 0, 0));
+  inst.setMatrixAt(3, m.makeTranslation(0, Infinity, 0));
+  assert.equal(frame().instances, 1);
+  assert.equal(frame().instances, 1);
+  assert.equal(warn.mock.callCount(), 1);
+  assert.match(String(warn.mock.calls[0].arguments[0]), /copy 2 of "soldiers"/);
+});
+
 test("native RetainedWorld instanced sync streams dirty deltas, retains runs, handles colors/singulars, and falls back on error", () => {
   const f = fixture();
   const { scene, frame, draws, motion, rays, submitted, retained, ranges, rowMajorCalls, prims, world } = f;
@@ -2339,6 +2520,64 @@ test("copies that only the camera sees keep their motion history while they stan
   assert.equal(next(), 0);
 });
 
+test("a mesh that no ray meets keeps its light, without a deformed copy", () => {
+  const { scene, frame, draws, submitted, input } = fixture();
+  const add = (input.deformations as { add: unknown }).add;
+  (input.deformations as { add: unknown }).add = () => { throw Error("deformed"); };
+  const moved = new T.MeshStandardNodeMaterial();
+  moved.positionNode = T.TSL.positionLocal.add(1);
+  const grass = new T.InstancedMesh(new T.PlaneGeometry(), moved, 3);
+  grass.userData.threeRTTraced = false;
+  // A material class that replaces the vertex program: rays would meet the shape before it.
+  class Skinned extends T.MeshStandardNodeMaterial {
+    override setupPosition(builder: T.NodeBuilder) { return super.setupPosition(builder); }
+  }
+  const crowd = new T.InstancedMesh(new T.BoxGeometry(), new Skinned(), 2);
+  const clear = new T.Mesh(new T.PlaneGeometry(), new T.MeshStandardMaterial({ transparent: true, depthWrite: false }));
+  clear.userData.threeRTTraced = false;
+  scene.add(grass, crowd, clear);
+  const stats = frame();
+  assert.equal(submitted.length, 0);
+  assert.equal(stats.receiverMeshes, 2);
+  assert.equal(stats.skippedMeshes, 0);
+  assert.ok(draws.camera.receives(grass, moved));
+  assert.ok(draws.camera.receives(crowd, crowd.material));
+  assert.ok(!draws.camera.receives(clear, clear.material));
+  assert.equal(frame().instances, 0);
+  (input.deformations as { add: unknown }).add = add;
+});
+
+test("a batch that no ray meets keeps its light", () => {
+  const { scene, frame, draws } = fixture();
+  const batch = new T.BatchedMesh(1, 24, 36, new T.MeshStandardMaterial());
+  batch.addInstance(batch.addGeometry(new T.BoxGeometry()));
+  batch.userData.threeRTTraced = false;
+  scene.add(batch);
+  assert.equal(frame().instances, 0);
+  assert.ok(draws.camera.receives(batch, batch.material as T.Material));
+});
+
+test("a mesh whose vertex program breaks its shape leaves the rays, and returns when it is whole", () => {
+  const { scene, frame, submitted, input } = fixture();
+  const material = new T.MeshStandardNodeMaterial();
+  material.positionNode = positionLocal.mul(uniform(1));
+  const flag = new T.Mesh(new T.PlaneGeometry(), material);
+  scene.add(flag, new T.Mesh(new T.BoxGeometry(), new T.MeshStandardMaterial()));
+  let worked = 0;
+  const shape = { geometry: flag.geometry, buffer: {} as GPUBuffer, revision: 1, historyRevision: 1, total: 4, register() {}, issue: undefined as string | undefined };
+  input.deformations.add = (() => (worked++, shape)) as unknown as DeformationPass["add"];
+  const buffers = () => submitted.map(([, position]) => position);
+  assert.equal(frame().instances, 2);
+  assert.ok(buffers().includes(shape.buffer));
+  shape.issue = "deformed-not-finite";
+  assert.equal(frame().instances, 1);
+  assert.ok(!buffers().includes(shape.buffer));
+  shape.issue = undefined;
+  assert.equal(frame().instances, 2);
+  assert.ok(buffers().includes(shape.buffer));
+  assert.equal(worked, 3, "the program runs all the while");
+});
+
 /** Two shapes and four objects, the last one behind the camera. */
 function batchOf(f: ReturnType<typeof fixture>) {
   const box = new T.BoxGeometry(), ball = new T.SphereGeometry(0.5, 8, 6);
@@ -2490,7 +2729,8 @@ test("a batch with a material for each group is left to the camera", () => {
   batch.geometry.addGroup(0, 36, 0);
   const stats = f.frame();
   assert.equal(stats.instances, 0);
-  assert.equal(stats.skippedMeshes, 1);
+  assert.equal(stats.skippedMeshes, 0);
+  assert.ok(f.draws.camera.receives(batch, batch.material[0]));
   batch.material = plain;
   batch.geometry.clearGroups();
   assert.equal(f.frame().instances, 4);

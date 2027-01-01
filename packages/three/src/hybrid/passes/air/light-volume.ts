@@ -2,7 +2,6 @@
 import * as THREE from "three/webgpu";
 import { cameraNear, cameraViewMatrix, clearcoatNormalView, clearcoatRoughness, int, mix, normalView, normalWorld, positionView, positionViewDirection, roughness, screenUV, texture3D, uniform, vec3 } from "three/tsl";
 import { raysWGSL, shadowQuery } from "../hits/alpha.ts";
-import { counterWGSL } from "../../shared/counters.ts";
 import type { Handle, Resources } from "../../graph/graph.ts";
 import type { HybridStats } from "../../settings/options.ts";
 import type { Feature, FeatureScene, FeatureSetup, FeatureView } from "../../view/feature.ts";
@@ -344,9 +343,8 @@ fn gatherCells(@builtin(global_invocation_id) id: vec3u) {
 `;
 
 const airRaysWGSL = (view: ViewProgram) => /* wgsl */ `
-${raysWGSL(view.paths!("probes"), shadowQuery(!!view.coverage, view.shadowTint))}
+${raysWGSL(view.paths!("probes"), shadowQuery(!!view.coverage, view.shadowTint), view)}
 ${pixelsWGSL(view)}
-${view.counters ? counterWGSL : ""}
 ${radianceWGSL(view)}
 ${directionsWGSL(true)}
 ${worldWGSL(airWorld)}

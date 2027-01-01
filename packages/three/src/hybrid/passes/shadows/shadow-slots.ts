@@ -38,6 +38,8 @@ ${adaptive ? `${historyCoordinates}
 @group(0) var previousMask: texture_2d_array<f32>;` : ""}
 
 // Few of all the lights are near a square of pixels. They are found once for the square, from the box around its surfaces.
+// No loop believes a number in a buffer.
+fn lightTotal() -> u32 { return min(params.lightCount, ${shadowLightCapacity}u); }
 var<workgroup> nearest: atomic<u32>;
 var<workgroup> farthest: atomic<u32>;
 var<workgroup> everywhere: atomic<u32>;
@@ -106,7 +108,7 @@ ${adaptive ? "" : `  // By day one light shines among many that are off. Then th
   if (index == 0u && atomicLoad(&nearest) != 0u) { boxAround(p, size); }
   workgroupBarrier();
   if (atomicLoad(&nearest) != 0u) {
-    for (var i = index; i < params.lightCount; i += 64u) {
+    for (var i = index; i < lightTotal(); i += 64u) {
       if (reachesBox(shadowLight(i))) { atomicOr(&lightsNear[i >> 5u], 1u << (i & 31u)); }
     }
   }
@@ -120,7 +122,7 @@ ${adaptive ? "" : `  // By day one light shines among many that are off. Then th
     var gains: array<f32, SLOTS>;
     var count = 0u;
     var weakest = 0u;
-    for (var word = 0u; 32u * word < params.lightCount; word++) {
+    for (var word = 0u; 32u * word < lightTotal(); word++) {
       for (var bits = atomicLoad(&lightsNear[word]); bits != 0u; bits &= bits - 1u) {
         let i = 32u * word + firstTrailingBit(bits);
         let gain = shadowedLight(shadowLight(i), pos, normal, usage);

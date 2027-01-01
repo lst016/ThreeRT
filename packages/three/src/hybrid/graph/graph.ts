@@ -1,5 +1,6 @@
 /// <reference types="@webgpu/types" />
-import type { Bindable, Blit, Kernel, Program } from "./shader.ts";
+import { Shader, type Bindable, type Blit, type Kernel, type Program } from "./shader.ts";
+import { countedWGSL, partSize, Tiles, type TileTimes } from "./tiles.ts";
 
 // The passes of a frame. They are recorded again for every frame, each with the resources it reads and writes, and run
 // in that order. A pass whose results nobody needs is left out, and a texture that only this graph uses exists from its
@@ -80,6 +81,9 @@ class Pass {
   y = 1;
   z = 1;
   size?: Handle<GPUBuffer>;
+  /** The invocations that have something to do, where that is less than whole workgroups. */
+  width = 0;
+  height = 0;
 
   clear() {
     this.run = this.kernel = this.blit = this.size = undefined;
@@ -177,17 +181,22 @@ export class RenderGraph {
   private readonly groups = new Map<Program, Bound[]>();
   /** With the commands that are not submitted yet. */
   private encoder?: GPUCommandEncoder;
+  /** Where a dispatch with rays has to be cut. */
+  private readonly tiles?: Tiles;
 
   constructor(device: GPUDevice) {
     this.device = device;
+    const { rayTiles } = device as { rayTiles?: TileTimes };
+    if (rayTiles) this.tiles = new Tiles(device, rayTiles);
   }
 
-  /** A frame can have several recordings. */
-  beginRecording(frame: number) {
+  /** A frame can have several recordings. With a `cut` its picture has nothing to do with the last one. */
+  beginRecording(frame: number, cut?: boolean) {
     if (this.running) throw new Error("A recording cannot begin while the graph runs");
     this.clear();
     this.recording++;
     this.frame = frame;
+    if (cut !== undefined) this.tiles?.begin(cut);
   }
 
   import<R extends Resource>(name: string, resource: R) {
@@ -218,12 +227,18 @@ export class RenderGraph {
     this.add(name, "external").allowPassCulling(false).setRenderFunc(run);
   }
 
+  /** The size of the output that everything here ends up in. */
+  setPicture(width: number, height: number) {
+    if (this.tiles) this.tiles.picture = { width, height };
+  }
+
   /** One dispatch of a kernel, which takes the resources that it names. */
   addDispatch(kernel: Kernel, resources: Resources, x: number, y = 1, z = 1) {
     const builder = this.addKernel(kernel, resources), { pass } = builder;
     pass.x = x;
     pass.y = y;
     pass.z = z;
+    pass.width = pass.height = 0;
     return builder;
   }
 
@@ -281,6 +296,7 @@ export class RenderGraph {
     for (const entries of this.pool.values()) for (const { texture } of entries) texture.destroy();
     this.pool.clear();
     this.groups.clear();
+    this.tiles?.dispose();
   }
 
   private add<C extends Commands = Commands>(name: string, kind: Kind) {
@@ -336,7 +352,8 @@ export class RenderGraph {
 
   private encode(pass: Pass, encoder: GPUCommandEncoder) {
     const { kernel, blit, size } = pass;
-    if (pass.kind === "compute") {
+    if (kernel && kernel.tile >= 0) this.executeTiles(pass, kernel, encoder);
+    else if (pass.kind === "compute") {
       const compute = encoder.beginComputePass({ label: pass.name });
       if (kernel) {
         compute.setPipeline(kernel.pipeline(this.device));
@@ -356,6 +373,44 @@ export class RenderGraph {
       raster.end();
     } else pass.run!({ encoder } as never);
   }
+
+  // A pass for each tile
+  private executeTiles(pass: Pass, kernel: Kernel, encoder: GPUCommandEncoder) {
+    const { x, y, z, size, bound } = pass, tiles = this.tiles!;
+    const plan = size ? tiles.planCounted(kernel) : tiles.plan(kernel, x, y, z), { id, areas } = plan;
+    // Where only the GPU knows the size, it also has to work out the parts.
+    const counted = size && areas.length > 1 ? tiles.counted(plan, x) : undefined;
+    if (counted) {
+      const cut = this.cutCounted ??= new Shader("ThreeRT parts", countedWGSL).kernel("cutCounted");
+      const own: Record<string, Bindable> = { size: size!.resource!, cuts: counted.cuts, parts: counted.parts };
+      const compute = encoder.beginComputePass({ label: cut.label });
+      compute.setPipeline(cut.pipeline(this.device));
+      compute.setBindGroup(0, this.groupsOf(cut, cut.bindings.map(({ name }) => own[name]))[0]);
+      compute.dispatchWorkgroups(Math.ceil(areas.length / 64));
+      compute.end();
+      bound[kernel.tile] = counted.binding;
+    } else {
+      tiles.reserve(areas.length);
+      bound[kernel.tile] = tiles.binding;
+    }
+    const pipeline = kernel.pipeline(this.device), groups = this.groupsOf(kernel, bound);
+    const { width, height } = tiles.picture, across = width / (pass.width || x * 8), down = height / (pass.height || y * 8);
+    for (const [i, { left, top, right, bottom }] of areas.entries()) {
+      const px = Math.round(left * 8 * across), py = Math.round(top * 8 * down);
+      const place = size ? [left, 0, right - left, 1]
+        : [px, py, Math.min(width, Math.round(right * 8 * across)) - px, Math.min(height, Math.round(bottom * 8 * down)) - py];
+      const compute = encoder.beginComputePass({ label: pass.name, tile: [id, i, areas.length, ...place] } as GPUComputePassDescriptor);
+      compute.setPipeline(pipeline);
+      const start = counted ? i * counted.stride : size ? tiles.offset(0, 0) : tiles.offset(left, top);
+      // (The uniform of a tile is in group 0.)
+      for (let group = 0; group < groups.length; group++) compute.setBindGroup(group, groups[group], group ? undefined : [start]);
+      if (counted) compute.dispatchWorkgroupsIndirect(counted.parts, i * counted.stride + partSize);
+      else if (size) compute.dispatchWorkgroupsIndirect(size.resource!, x);
+      else compute.dispatchWorkgroups(right - left, bottom - top, z);
+      compute.end();
+    }
+  }
+  private cutCounted?: Kernel;
 
   private acquire(handle: Handle) {
     const { width, height, layers = 1, format } = handle.descriptor!, { usage } = handle;
@@ -388,7 +443,7 @@ export class RenderGraph {
 
   private bind<C extends Commands>(builder: PassBuilder<C>, program: Program, resources: Resources) {
     const { bound } = builder.pass;
-    program.resources(resources, bound);
+    program.resources(resources, bound, this.tiles?.binding);
     for (let i = 0; i < bound.length; i++) {
       const resource = bound[i], { access, layout } = program.bindings[i];
       if (!(resource instanceof Handle)) continue;

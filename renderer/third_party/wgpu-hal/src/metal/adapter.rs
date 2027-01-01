@@ -17,7 +17,7 @@ use wgpu_sync::{atomic, Mutex, OnceCell};
 
 use crate::metal::QueueShared;
 
-use super::{OsFeatures, TimestampQuerySupport};
+use super::{AccelerationFence, OsFeatures, TimestampQuerySupport};
 
 /// Check if a device's class has a given method in its method table.
 ///
@@ -70,6 +70,10 @@ fn render_icb_probe_allowed(
 ///
 /// [new command buffer]: https://developer.apple.com/documentation/metal/mtlcommandqueue/makecommandbuffer()?language=objc
 pub(super) const MAX_COMMAND_BUFFERS: usize = 4096;
+
+/// When so many are submitted and wait for the thread of the queue, the renderer waits too. Far below the limit above:
+/// encoders that are still open count there as well.
+pub(super) const MAX_IN_LINE: usize = 1024;
 
 /// "Maximum number of entries in the buffer argument table, per graphics or kernel function"
 ///
@@ -204,6 +208,9 @@ impl crate::Adapter for super::Adapter {
             let icb =
                 super::icb::IcbContext::new(&self.shared, Arc::clone(&counters)).map(Arc::new);
 
+            let slots = super::slots::Slots::default();
+            let health = Arc::new(super::fault::Health::new(&slots));
+
             Ok(crate::OpenDevice {
                 device: super::Device {
                     shared: Arc::clone(&self.shared),
@@ -211,14 +218,20 @@ impl crate::Adapter for super::Adapter {
                     counters,
                     limits: limits.clone(),
                     icb: icb.clone(),
+                    health: Arc::clone(&health),
                 },
                 queue: super::Queue {
                     shared: Arc::new(QueueShared {
                         raw: queue,
-                        command_buffer_created_not_submitted: atomic::AtomicUsize::new(0),
+                        command_buffer_created_not_submitted: slots,
                         pending_waits: Mutex::new(Vec::new()),
                         pending_signals: Mutex::new(Vec::new()),
                         relay: OnceCell::new(),
+                        line: OnceCell::new(),
+                        health,
+                        acceleration_structure_fence: Mutex::new(AccelerationFence::new(
+                            device.newFence(),
+                        )),
                     }),
                     timestamp_period,
                     icb,

@@ -100,7 +100,8 @@ test("every effect has its own rays and targets, and counts its rays once", () =
   assert.doesNotMatch(occlusion, /chroma|diffuseOut|lightVisibility/);
   for (const [code, budget] of [[shadows, "shadowCount"], [occlusion, "occlusionCount"], [rays, "diffuseCount"], [rays, "reflectionCount"]])
     assert.match(code, new RegExp(`let \\w+ = ${budget}\\(\\w+(\\.\\w+)?, flags`));
-  const counted = (code: string) => [...code.matchAll(/atomicAdd\(&rayCounts\[(\d+)/g)].map(match => match[1]);
+  // The budget of an invocation (27) is in every shader with rays.
+  const counted = (code: string) => [...code.matchAll(/atomicAdd\(&rayCounts\[(\d+)/g)].map(match => match[1]).filter(field => field !== "27");
   const all = [shadows, occlusion, rays].flatMap(counted);
   assert.equal(new Set(all).size, all.length);
   assert.ok(all.length > 8);
@@ -356,8 +357,10 @@ test("secondary filters change bindings without duplicating the material graph o
       return hits.paths!("receivers");
     };
     assert.equal(variant(12), variant(11));
-    assert.equal(variant(9), variant(12));
-    assert.notEqual(variant(8), variant(9));
+    // A closer model that brings the ninth map must not compile the rays again.
+    assert.equal(variant(8), variant(9));
+    assert.equal(variant(5), variant(12));
+    assert.notEqual(variant(4), variant(5));
     hits.dispose();
     // With a table all of them are as they are, and another one changes no shader.
     const able = { ...device, features: new Set(["threert-texture-tables"]) } as unknown as GPUDevice;

@@ -54,6 +54,8 @@ interface SceneInput extends MeshInput, LightInput {
   emitters?: ReflectionEmitters;
   visible?: VisibleTriangles;
   chunks?: RayChunks;
+  /** Rays of a surface that no ray meets pass what stands for it (`proxyTolerance`). */
+  leavesProxies?: boolean;
 }
 
 export class SceneDraws {
@@ -113,7 +115,7 @@ export class SceneDraws {
     particles.begin(scene, camera, clock, size.width, size.height, params.normalBias);
     if (!preview) this.input.deformations.begin(scene, camera, clock);
     hits.begin(scene, camera, params, clock);
-    if (view.projection?.canSimplify) view.origins = !this.input.reflections?.reuse || hits.textures.reserveOrigin();
+    if (view.projection?.canSimplify || this.input.leavesProxies) view.origins = !this.input.reflections?.reuse || hits.textures.reserveOrigin();
     view.sky = tracedSky(scene, !!params.environment);
     // A shadow proxy is often on a layer the main camera never draws.
     // Defer only those meshes until we know the lights, in either scene order.
@@ -163,7 +165,7 @@ export class SceneDraws {
       if (!preview && o instanceof THREE.LOD && o.autoUpdate) o.update(camera);
       if (this.input.bounce && o.userData.threeRTVolume) hits.media.add(o, o.userData.threeRTVolume, params);
       if (this.input.bounce && o instanceof THREE.Light) hits.sceneLight(o);
-      this.lights.see(o, lights);
+      this.lights.see(o, lights, !!preview);
       if (!view.air && this.input.bounce && o instanceof THREE.Mesh) view.air = this.camera.inAir(o, camera, view.sky);
       if (o instanceof THREE.Mesh && o.material instanceof THREE.VolumeNodeMaterial) {
         const m = o.material;
@@ -296,7 +298,7 @@ export class SceneDraws {
     chunks?.arrange(visible, maskOf);
     placing.start(frame, camera, stats, this.readers(view), chunks);
     for (const draw of visible) {
-      const { o, geometry, mask: categories, faces = 0, parts, batch, group } = draw;
+      const { o, geometry, mask: categories, faces = 0, parts, batch, group, deformed } = draw;
       // Filter just the shadow bit. A camera-visible mesh can still be hit
       // by AO and reflection rays when a light excludes its layer.
       let mask = categories & 1 ? (categories & ~1) | hits.shadowLayers.caster(o) : categories;
@@ -307,6 +309,11 @@ export class SceneDraws {
         mask &= draw.solid ? plainRays : 0;
         waiting!.add(o);
         if (inspector) for (const { diagnostic } of parts) if (diagnostic) inspector.wait(diagnostic, mask !== 0);
+      }
+      // Its program still runs for the camera, and tells when the shape is whole again.
+      if (mask && deformed?.issue) {
+        mask = 0;
+        for (const part of parts) if (part.diagnostic) inspector?.reject(part.diagnostic, deformed.issue);
       }
       // An instance of no category is in the scene and out of every ray's way.
       const met = parked(o) || !mask ? 0 : mask | faces;

@@ -65,8 +65,15 @@ export class ShadowLayers {
 /** Whether a light has no place, only a direction. */
 export const isDistant = (light: T.Object3D): light is T.DirectionalLight | SunLight => light instanceof T.DirectionalLight || isSun(light);
 
+/** Whether only rays give a light its shadow: `light.userData.threeRTCastShadow` is true or false while `castShadow` is off.
+ * Without rays such a light has no shadow and takes neither a shadow map nor a sampler. The materials have a place for its
+ * shadow with either value, so that switching between them makes no new shader. */
+export const raysAlone = (light: DirectLight) =>
+  !light.castShadow && typeof light.userData.threeRTCastShadow === "boolean" && !light.shadow.shadowNode;
+
 /** Whether rays look for what stands in the way of a light. A shadow node does that by itself. */
-export const castsShadow = (light: DirectLight) => light.castShadow && !light.shadow.shadowNode;
+export const castsShadow = (light: DirectLight) =>
+  (light.castShadow || light.userData.threeRTCastShadow === true) && !light.shadow.shadowNode;
 
 const luminance = ({ color, intensity }: T.Light) => intensity * (0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b);
 

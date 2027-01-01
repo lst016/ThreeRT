@@ -167,10 +167,7 @@ impl Work {
                 })
             }),
             Self::Compute(spec, inputs) => spec.build(device, &inputs, cache).map(|pipeline| {
-                Compiled::Compute(ComputeRes {
-                    pipeline: Later::ready(pipeline),
-                    label: spec.label,
-                })
+                Compiled::Compute(ComputeRes::new(Later::ready(pipeline), spec.label, inputs.rays))
             }),
         }
     }
@@ -216,6 +213,9 @@ pub(crate) struct Compiler {
 
 impl Compiler {
     pub fn new(device: wgpu::Device) -> Self {
+        // Metal otherwise compiles no more than two at a time.
+        #[cfg(target_os = "macos")]
+        gpu::compile_at_once(&device);
         let queue = Arc::<Queue>::default();
         let workers = (0..threads())
             .map_while(|_| {
@@ -343,7 +343,7 @@ mod tests {
             source: wgpu::ShaderSource::Wgsl("@compute @workgroup_size(1) fn main() {}".into()),
         });
         let mut slab = Slab::default();
-        let id = slab.insert(Res::Shader(ShaderRes { module }));
+        let id = slab.insert(Res::Shader(ShaderRes { module, rays: false }));
         (device, slab, id)
     }
 
@@ -416,6 +416,25 @@ mod tests {
         let pipeline = compiler.receive(1).pop().unwrap();
         assert!(!pipeline.shader && pipeline.token == 3.);
         assert!(matches!(pipeline.result, Ok(Compiled::Compute(_))));
+        assert!(pollster::block_on(scope.pop()).is_none());
+    }
+
+    #[test]
+    fn several_workers_keep_the_errors_of_their_own_jobs() {
+        let (device, slab, id) = fixture();
+        let compiler = Compiler::new(device.clone());
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        for token in 0..64 {
+            let entry = if token % 3 == 0 { "bad" } else { "main" };
+            compiler.enqueue(f64::from(token), spec(id, entry), &slab, None).unwrap();
+        }
+        drop(slab);
+        let mut seen = [false; 64];
+        for done in compiler.receive(64) {
+            let token = done.token as usize;
+            assert!(!std::mem::replace(&mut seen[token], true));
+            assert_eq!(done.result.is_err(), token % 3 == 0, "{token}");
+        }
         assert!(pollster::block_on(scope.pop()).is_none());
     }
 

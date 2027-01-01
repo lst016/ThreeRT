@@ -1,3 +1,4 @@
+use alloc::sync::Arc;
 use core::{ptr::NonNull, slice};
 
 use objc2::runtime::ProtocolObject;
@@ -23,6 +24,8 @@ pub(super) fn supports_render_icb(
     msl_version: MTLLanguageVersion,
     optimize: bool,
 ) -> bool {
+    // The probe has a queue of its own, before the device has any health.
+    let health = Arc::default();
     let library = match super::device::compile_msl_library(device, msl_version, false, PROBE_SHADER)
     {
         Ok(library) => library,
@@ -187,9 +190,16 @@ pub(super) fn supports_render_icb(
         }
         blit.endEncoding();
     }
-    generation_buffer.commit();
-    generation_buffer.waitUntilCompleted();
-    if generation_buffer.status() != MTLCommandBufferStatus::Completed {
+    if super::commit(
+        &generation_buffer,
+        &health,
+        None,
+        &super::gate::Note::default(),
+    )
+    .is_err()
+        || !health.drain()
+        || generation_buffer.status() != MTLCommandBufferStatus::Completed
+    {
         log::debug!(
             "Metal render ICB generation probe failed: {:?}",
             generation_buffer.error()
@@ -239,9 +249,16 @@ pub(super) fn supports_render_icb(
     }
     blit.endEncoding();
 
-    command_buffer.commit();
-    command_buffer.waitUntilCompleted();
-    if command_buffer.status() != MTLCommandBufferStatus::Completed {
+    if super::commit(
+        &command_buffer,
+        &health,
+        None,
+        &super::gate::Note::default(),
+    )
+    .is_err()
+        || !health.drain()
+        || command_buffer.status() != MTLCommandBufferStatus::Completed
+    {
         log::debug!(
             "Metal render ICB probe command failed: {:?}",
             command_buffer.error()

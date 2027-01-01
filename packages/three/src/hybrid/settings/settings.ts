@@ -22,7 +22,7 @@ const switches = [
   "shadows", "ambientOcclusion", "reflections", "globalIllumination",
   "nearLights", "volumetricFog",
 ] as const;
-const grids = ["rayScale", "shadowRayScale", "diffuseRayScale", "reflectionRayScale"] as const;
+const grids = ["rayScale", "shadowRayScale", "aoRayScale", "diffuseRayScale", "reflectionRayScale"] as const;
 
 export type HybridSetting = keyof typeof hybridChoices | keyof typeof integers |
   typeof switches[number] | typeof grids[number] | "renderScale";

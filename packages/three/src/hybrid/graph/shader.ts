@@ -57,6 +57,29 @@ export function tellRefused(error: string) {
   console.error("ThreeRT: rays do without a program that does not compile.\n" + error);
 }
 
+/** The uniform with the first workgroup of a tile (tiles.ts). */
+const tileName = "rayTileStart";
+const entryPoints = /@compute\s+@workgroup_size\(([^)]*)\)\s*fn\s+(\w+)\s*\(([\s\S]*?)\)\s*\{/g;
+
+// Every id that such an entry point gets counts from the first workgroup of its tile.
+function moveEntries(source: string, traces: (name: string) => boolean) {
+  let moved = false;
+  const code = source.replace(entryPoints, (whole, size: string, name: string, parameters: string) => {
+    if (!traces(name)) return whole;
+    const [x, y = "1", z = "1"] = size.split(",").map(part => part.trim());
+    let starts = "";
+    const renamed = parameters.replace(/@builtin\((\w+)\)\s*(\w+)/g, (parameter, builtin: string, id: string) => {
+      if (builtin === "num_workgroups") throw new Error(`"${name}" traces rays and cannot ask for "num_workgroups"`);
+      if (builtin !== "global_invocation_id" && builtin !== "workgroup_id") return parameter;
+      starts += `\n  let ${id} = ${id}InTile + ${tileName}.xyz${builtin === "workgroup_id" ? "" : ` * vec3u(${x}u, ${y}u, ${z}u)`};`;
+      return `@builtin(${builtin}) ${id}InTile`;
+    });
+    moved = true;
+    return `@compute @workgroup_size(${size})\nfn ${name}(${renamed}) {${starts}`;
+  });
+  return moved ? `${code}\n@group(0) var<uniform> ${tileName}: vec4u;\n` : source;
+}
+
 /** `filtered`: the resources that are not only loaded, each with the functions that take it. */
 interface Reach { calls: Set<string>; resources: Set<string>; filtered: Map<string, Set<string>> }
 
@@ -101,17 +124,33 @@ export class Shader {
   private readonly blits = new Map<string, Blit>();
   private readonly modules = new WeakMap<GPUDevice, GPUShaderModule>();
 
-  constructor(label: string, source: string) {
+  /** With `tiled`, entry points that trace rays can run on a part of their dispatch. */
+  constructor(label: string, source: string, tiled = false) {
     this.label = label;
+    let code = this.parse(source);
+    if (tiled) {
+      const moved = moveEntries(source, name => this.resources(name).some(({ layout }) => layout.accelerationStructure));
+      if (moved !== source) {
+        this.bindings.clear();
+        this.functions.clear();
+        this.reached.clear();
+        code = this.parse(moved);
+      }
+    }
+    this.code = Array.from(this.bindings.values()).some(({ layout }) => layout.count) ? "enable wgpu_binding_array;" + code : code;
+  }
+
+  private parse(source: string) {
+    const { label } = this;
     const numbers: number[] = [];
     const code = source.replace(declaration, (_, group: string, space: string | undefined, name: string, type: string) => {
       if (this.bindings.has(name)) throw new Error(`"${label}" declares "${name}" twice`);
       const number = numbers[Number(group)] ??= 0;
       numbers[Number(group)]++;
-      this.bindings.set(name, { name, group: Number(group), number, ...describe(space ?? "", type.trim()) });
+      this.bindings.set(name, { name, group: Number(group), number, ...describe(space ?? "", type.trim()),
+        ...name === tileName && { layout: { buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: 16 } } } });
       return `@group(${group}) @binding(${number}) var${space ? `<${space}>` : ""} ${name}: ${type};`;
     });
-    this.code = Array.from(this.bindings.values()).some(({ layout }) => layout.count) ? "enable wgpu_binding_array;" + code : code;
     const text = source.replace(/\/\*[\s\S]*?\*\/|\/\/.*/g, "");
     for (const match of text.matchAll(/\bfn\s+(\w+)\s*\(/g)) {
       let at = text.indexOf("{", match.index), depth = 0;
@@ -124,6 +163,7 @@ export class Shader {
       }
       this.functions.set(match[1], text.slice(match.index, at + 1));
     }
+    return code;
   }
 
   module(device: GPUDevice) {
@@ -233,10 +273,10 @@ export abstract class Program<P extends GPUPipelineBase = GPUPipelineBase> {
   }
 
   /** Its own ones of a table of named resources, in the order of the bindings. */
-  resources<R>(table: Readonly<Record<string, R | undefined>>, found: R[] = []) {
+  resources<R>(table: Readonly<Record<string, R | undefined>>, found: R[] = [], tile?: R) {
     found.length = 0;
     for (const { name } of this.bindings) {
-      const resource = table[name];
+      const resource = table[name] ?? (name === tileName ? tile : undefined);
       if (!resource) throw new Error(`"${this.label}" has no resource for "${name}"`);
       found.push(resource);
     }
@@ -270,6 +310,9 @@ export abstract class Program<P extends GPUPipelineBase = GPUPipelineBase> {
 }
 
 export class Kernel extends Program<GPUComputePipeline> {
+  /** Where the first workgroup of a tile is in `bindings`, or -1 if this one always runs as a whole. */
+  readonly tile = this.bindings.findIndex(({ name }) => name === tileName);
+
   protected get stage() { return GPUShaderStage.COMPUTE; }
 
   /** At once, without a graph. */

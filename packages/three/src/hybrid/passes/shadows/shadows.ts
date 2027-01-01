@@ -1,5 +1,4 @@
 import { raysWGSL, shadowQuery } from "../hits/alpha.ts";
-import { counterWGSL } from "../../shared/counters.ts";
 import { cutoutCellsWGSL, cutoutStartWGSL, findCutoutsWGSL, requestCutoutsWGSL } from "../hits/cutouts.ts";
 import { historyCoordinates } from "../history/history.ts";
 import { neighbourhoodWGSL, separateBlendWGSL } from "../history/history-filter.ts";
@@ -8,7 +7,7 @@ import { lightUse } from "../../shared/receiver.ts";
 import { tally, tallyReceiver } from "../../shared/sampling.ts";
 import { slotsWGSL } from "../../shared/shadow-channels.ts";
 import { ANY_SURFACE, RAY_START } from "../../scene/sections.ts";
-import type { ViewProgram } from "../../shared/program.ts";
+import { coarseOcclusion, type ViewProgram } from "../../shared/program.ts";
 
 // The shadows of the traced lights. This is a visibility, not a second lighting model: Three.js still evaluates the
 // material. At every pixel each light that reaches it has a channel of the mask (shared/shadow-channels.ts), and so has the
@@ -93,22 +92,22 @@ fn rayOrigin(pixel: vec2i, size: vec2u, z: f32, pos: vec3f, normal: vec3f, bias:
 
 /** With a pass for cut-outs, the first one finds the cells behind them and the second one tests those again. */
 export function shadowsWGSL(view: ViewProgram, cutouts?: "find" | "test") {
-  const { colored, lightSlots, origins, occlusion, counters, shadowTint } = view;
+  const { colored, lightSlots, origins, counters, shadowTint } = view;
+  const taken = view.occlusion && !coarseOcclusion(view);
   const adaptive = view.sampling === "adaptive", counted = !!counters?.sampling;
   // The way out is looked for once in a pixel, and only if there is a light that it faces.
   const tries = !origins && leavesProxy(view), sides = passesBacks(view) ? "DRAWN_SIDES" : undefined;
   const coverage = cutouts === "find" ? "" : view.coverage;
   return /* wgsl */ `
-${raysWGSL(coverage, cutouts === "find" ? findCutoutsWGSL(sides) : shadowQuery(!!coverage, shadowTint, sides))}
+${raysWGSL(coverage, cutouts === "find" ? findCutoutsWGSL(sides) : shadowQuery(!!coverage, shadowTint, sides), view)}
 ${pixelsWGSL(view)}
-${counters ? counterWGSL : ""}
 ${cutouts === "test" ? cutoutCellsWGSL : ""}
 ${rayOriginWGSL(origins, leavesProxy(view) ? view.proxyTolerance : 0)}
 ${shadowRegionWGSL}
 @group(0) var visibility: texture_storage_2d_array<rgba8unorm, write>;
 ${slotsWGSL(lightSlots, view.stillOcclusion)}
 ${colored ? "@group(0) var chroma: texture_storage_2d_array<rgba8unorm,write>;" : ""}
-${occlusion ? "@group(0) var occlusionIn: texture_2d<f32>;" : ""}
+${taken ? "@group(0) var occlusionIn: texture_2d<f32>;" : ""}
 
 ${tries ? `// The same for all lights of a pixel.
 struct WayOut { known: bool, origin: vec3f }
@@ -154,8 +153,7 @@ fn shadow(pos: vec3f, front: vec3f, normal: vec3f, bias: f32, lightUse: u32, lam
 @compute @workgroup_size(8, 8)
 fn ${cutouts === "test" ? "testCutouts" : "traceShadows"}(@builtin(global_invocation_id) thread: vec3u) {
   let size = textureDimensions(depth);
-  ${cutouts === "test" ? cutoutStartWGSL : `${cellWGSL("visibility", view)}
-  if (!${cellTraces(view, view.grid.shadow)}) { return; }`}
+  ${cutouts === "test" ? cutoutStartWGSL : cellWGSL("visibility", view)}
   let z = textureLoad(depth, pixel, 0);
   let material = receiver(pixel);
   let receives = z < 1.0 && material.w >= 0.0;
@@ -172,21 +170,20 @@ fn ${cutouts === "test" ? "testCutouts" : "traceShadows"}(@builtin(global_invoca
     let delta = select(moved.xyz,vec3f(0),moved.w != 0.0);` : ""}
     // A slot beyond the eighth has no bit, and always all of its rays.
     let flags = ${!adaptive ? "0u" : lightSlots ? "(textureLoad(lightSlots,pixel,0).x >> 24u) | 0xffffff00u" : "u32(textureLoad(velocity,pixel,0).w)"};
-    ${tallyReceiver(counted && view.grid.shadow === view.grid.dispatch, adaptive)}
-    let shadowCell = id.xy / u32(shadowStride / stride);
+    ${tallyReceiver(counted && view.grid.shadow <= view.grid.receivers, adaptive)}
     let lightUse = receiverUse(pixel);
     let lights = lightsNow(pixel);
     for (var slot = 0u; slot < SLOTS; slot++) {
       let i = lightIn(lights, slotChannel(slot));
       if (i >= params.lightCount) { break; }
       let lamp = shadowLight(i);
-      let lit = shadow(${origins ? "pos + delta, origin + delta" : "pos, origin"}, normal, bias, lightUse, lamp, shadowCell, flags, slot, i);
+      let lit = shadow(${origins ? "pos + delta, origin + delta" : "pos, origin"}, normal, bias, lightUse, lamp, id.xy, flags, slot, i);
       let rgb = mix(vec3f(1), lit, lamp.shadow);
       let energy = max(max(rgb.r,rgb.g),rgb.b);
       result[slotChannel(slot)] = energy;
       ${colored ? "textureStore(chroma, id.xy, slot, vec4f(rgb,energy));" : ""}
     }
-    ${occlusion ? `let open = textureLoad(occlusionIn, id.xy, 0);
+    ${taken ? `let open = textureLoad(occlusionIn, id.xy, 0);
     result[3] = open.r;${view.stillOcclusion ? "\n    result[2] = open.g;" : ""}` : ""}
   }
   ${colored ? `if (!receives) {

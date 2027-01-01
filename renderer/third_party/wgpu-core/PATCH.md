@@ -1,7 +1,7 @@
 # wgpu 31.0.1 and wgpu-core 31.0.1, patched for ThreeRT
 
 These are wgpu 31.0.1 (`third_party/wgpu`), wgpu-core 31.0.1 (this directory) and wgpu-hal 31.0.1 (`third_party/wgpu-hal`)
-from crates.io (MIT OR Apache-2.0, the licenses beside each). ThreeRT makes thirteen changes.
+from crates.io (MIT OR Apache-2.0, the licenses beside each). ThreeRT makes fourteen changes.
 1. **a TLAS build writes only the instances that changed since the last one** (below);
 2. **display-compositor timed presentation** (`src/present.rs` `Surface::present_after`, `Queue::present_after` and
    `Surface::supports_timed_present`, see `../wgpu-hal/PATCH.md`).
@@ -44,6 +44,9 @@ from crates.io (MIT OR Apache-2.0, the licenses beside each). ThreeRT makes thir
    entry in the queue's list. With a second request after that build the BLAS stood there twice: the older entry took
    the newer request's place and read the size, maybe before the newer build was done, and the other one then met
    `Ready` and panicked. Each entry now names its build, and one of an older build is passed over.
+14. **A loss that Metal finds in a finished command buffer ends the wait for it** (`src/device/resource.rs`
+   `after_reported_loss`). `Device::maintain` returned early on such an error, which `wgpu`'s `Device::poll` answers with a
+   panic, and the callbacks of the lost work never ran. See `../wgpu-hal/PATCH.md`.
 
 The renderer and native host workspaces select the same patches through `[patch.crates-io]`.
 
@@ -81,14 +84,16 @@ far up a slot was touched, nothing uses it, and its comment says as much.
   - serialises the changed slots alone and copies each run of them to its place in the TLAS's instance buffer (the
     slots keep their positions: upstream packs the present instances together, so one removed moved all after it);
   - writes an empty slot as a copy of the TLAS's first BLAS (`TlasSlots::null`, held for the TLAS's life) with mask 0,
-    scaled to a point (1e-6 of its size) where the instance that gave it stood (`TlasSlots::null_at`): never hit, and
-    an instance as any other to the build. (It was a zero transform until 2026-11-27. Among such instances Metal's
+    scaled to a point (1e-6 of its size) in a place of its own beside where the instance that gave it stood
+    (`TlasSlots::null_at`): never hit, and an instance as any other to the build. (Until 2026-12-27 all stood in one
+    place, and a ray that began there tested each: 50 ms for the light probes of a scene with 80,000 empty slots.) (It was a zero transform until 2026-11-27. Among such instances Metal's
     structure lost a scene's only wall to every ray, and a ray from the world origin its hits: a scene with room
     for edits has a thousand empty slots.) The slots left empty before the first BLAS came are written so when it
     comes (the builds until then take no instance);
   - builds from the instance buffer as it now is, up to the last slot that holds an instance (`TlasSlots::end`). An
     owner keeps up to twice the slots it needs, and the empty ones, all at one point, cost a build more than instances
     do: 35,000 instances in 65,536 slots took 1.0 ms on an RTX 5070, and 0.27 ms without the slots after them;
+    empty slots before `TlasSlots::end` are placed apart (`src/command/empty_slots.rs`) so none pile up at one point;
   - gives the TLAS its BLASes once each as its dependencies, and its highest intersection index and the kinds of
     geometry its intersection indices name, all from the slots it keeps (an empty slot is never hit and is not among
     them).

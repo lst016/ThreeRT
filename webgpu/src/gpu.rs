@@ -83,6 +83,10 @@ pub fn init(opts: &GpuOptions) -> Result<Handle, String> {
         }
         return Ok(g);
     }
+    #[cfg(target_os = "macos")]
+    if let Some(reason) = crate::stuck::reason() {
+        return Err(reason);
+    }
     let debug = opts.debug || std::env::var_os("THREERT_WGPU_DEBUG").is_some() || std::env::var_os("POCKET_WGPU_DEBUG").is_some();
     let backends = BACKENDS;
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -133,9 +137,15 @@ pub fn init(opts: &GpuOptions) -> Result<Handle, String> {
             }
             eprintln!("[webgpu] device lost: {msg}");
             *LOST.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+            // The page looks at its errors next, and at the loss with them.
+            HAS_UNCAPTURED.store(true, Ordering::Relaxed);
         }
     });
     let created = Gpu { context, js_features };
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if crate::submit_mode() == crate::SubmitMode::Threaded {
+        start_line(&created.queue);
+    }
     #[cfg(not(target_os = "android"))]
     let _ = GPU.set(created);
     #[cfg(target_os = "android")]
@@ -155,6 +165,206 @@ pub fn get() -> Option<Handle> {
 
 pub fn is_lost() -> bool {
     INVALID.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Why the device was lost, as the page is told through `GPUDevice.lost`.
+pub fn lost_reason() -> Option<String> {
+    let reason = LOST.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if let Some(fatal) = get().and_then(|g| metal_faults(&g.device)).and_then(|f| f.fatal) {
+        return Some(format!("{reason}: {fatal}"));
+    }
+    Some(reason)
+}
+
+/// Lets Metal compile in as many processes as threads ask for it. (Without, an M4 Max with macOS 26 does so as well.)
+#[cfg(target_os = "macos")]
+pub(crate) fn compile_at_once(device: &wgpu::Device) {
+    use objc2_metal::MTLDevice as _;
+    // SAFETY: this only changes a setting of the device.
+    if let Some(device) = unsafe { device.as_hal::<wgpu::hal::api::Metal>() } {
+        if objc2::available!(macos = 13.3) {
+            device.raw_device().setShouldMaximizeConcurrentCompilation(true);
+        }
+    }
+}
+
+/// What the finished command buffers reported (renderer/third_party/wgpu-hal/src/metal/fault.rs).
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) fn metal_faults(device: &wgpu::Device) -> Option<wgpu::hal::metal::GpuFaults> {
+    // SAFETY: the device is only asked for its counters.
+    Some(unsafe { device.as_hal::<wgpu::hal::api::Metal>() }?.gpu_faults())
+}
+
+/// How long the parts of dispatches with rays were on the GPU since the last call: plan, index and milliseconds
+#[cfg(all(feature = "ray-query", any(target_os = "macos", target_os = "ios")))]
+pub(crate) fn tile_times(device: &wgpu::Device) -> Vec<(u32, u32, f64)> {
+    // SAFETY: as above.
+    let times = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }.map(|device| device.take_pass_times());
+    times.into_iter().flatten().filter_map(|(label, time)| {
+        let (plan, index) = crate::cmd::tile_of(&label)?;
+        Some((plan, index, time.as_secs_f64() * 1e3))
+    }).collect()
+}
+
+/// `THREERT_RAY_TILES=8x4` cuts every dispatch with rays over the picture into 8 columns and 4 rows.
+#[cfg(all(feature = "gpu-fault-test", target_os = "macos"))]
+pub(crate) fn fixed_tiles() -> Option<(u32, u32)> {
+    let text = std::env::var("THREERT_RAY_TILES").ok()?;
+    let grid = text.split_once('x').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)));
+    // A run with a misspelled grid would show nothing.
+    // More would run out of command buffers.
+    let grid = grid.filter(|&(x, y)| x > 0 && y > 0 && x <= 256 && y <= 256 && x * y <= 256);
+    Some(grid.unwrap_or_else(|| panic!("THREERT_RAY_TILES: {text:?} is no grid of 256 tiles or fewer")))
+}
+
+/// How long the page waited in this frame until its builds were confirmed, in nanoseconds
+#[cfg(all(feature = "gpu-fault-test", target_os = "macos"))]
+pub(crate) static CONFIRMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Ends the line of a frame in the log of a build for tests (renderer/third_party/wgpu-hal/src/metal/frame_log.rs).
+#[cfg(all(feature = "gpu-fault-test", target_os = "macos"))]
+fn waited_text() -> String {
+    let waited = CONFIRMED.swap(0, std::sync::atomic::Ordering::Relaxed);
+    format!("; waited {:.1} ms to confirm them", waited as f64 / 1e6)
+}
+
+/// Calls `f` with the queue of Metal, once everything the renderer submitted before is in line there.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn metal_queue<R>(queue: &wgpu::Queue, f: impl FnOnce(&wgpu::hal::metal::Queue) -> R) -> Option<R> {
+    // SAFETY: none of the functions used here submits, destroys or keeps anything.
+    Some(f(&*unsafe { queue.as_hal::<wgpu::hal::api::Metal>() }?))
+}
+
+/// Lets a thread of the queue wait where one command buffer has to end before the next, and not whoever submits them.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) fn start_line(queue: &wgpu::Queue) {
+    if metal_queue(queue, |queue| queue.start_line()) == Some(false) {
+        eprintln!("[webgpu] the queue has no thread of its own: submissions wait for the GPU");
+    }
+}
+
+#[cfg(all(feature = "ray-query", any(target_os = "macos", target_os = "ios")))]
+pub(crate) fn has_line(queue: &wgpu::Queue) -> bool {
+    metal_queue(queue, |queue| queue.has_line()) == Some(true)
+}
+
+#[cfg(all(feature = "ray-query", any(target_os = "macos", target_os = "ios")))]
+pub(crate) fn allow_rays(queue: &wgpu::Queue, failures: u64) {
+    metal_queue(queue, |queue| queue.allow_rays(failures));
+}
+
+/// What the GPU found out about the shapes of a scene, to be read once it is done with them
+#[cfg(all(feature = "ray-query", any(target_os = "macos", target_os = "ios")))]
+pub(crate) struct Looks {
+    /// The buffers, and for each the shapes in it: where, and whether it has so many corners that they may not be in one point
+    list: Vec<(objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer>>, Vec<(u32, bool)>)>,
+}
+// SAFETY: a buffer of Metal may be used on every thread.
+#[cfg(all(feature = "ray-query", any(target_os = "macos", target_os = "ios")))]
+unsafe impl Send for Looks {}
+
+#[cfg(all(feature = "ray-query", any(target_os = "macos", target_os = "ios")))]
+impl Looks {
+    pub(crate) fn new() -> Self {
+        Self { list: Vec::new() }
+    }
+
+    pub(crate) fn add(&mut self, buffer: &wgpu::Buffer, shapes: Vec<(u32, bool)>) -> bool {
+        use objc2_metal::{MTLBuffer as _, MTLResource as _};
+        // SAFETY: the buffer is only read, by the CPU, and kept until then.
+        let Some(raw) = (unsafe { buffer.as_hal::<wgpu::hal::api::Metal>() }) else { return false };
+        let raw = objc2::Message::retain(raw.raw_handle());
+        let end = shapes.iter().map(|s| (s.0 as usize + 1) * 16).max().unwrap_or(0);
+        if raw.storageMode() != objc2_metal::MTLStorageMode::Shared || end > raw.length() {
+            return false;
+        }
+        self.list.push((raw, shapes));
+        true
+    }
+
+    /// Whether no shape is broken. As `shapeVerdict` in packages/three/src/hybrid/scene/shape-check.ts.
+    pub(crate) fn whole(&self) -> bool {
+        use objc2_metal::MTLBuffer as _;
+        self.list.iter().all(|(buffer, shapes)| {
+            let words = buffer.contents().as_ptr().cast::<u32>();
+            shapes.iter().all(|&(at, many)| {
+                // SAFETY: `add` compared it with the length, and the GPU is done with what wrote it.
+                let word = |i: usize| unsafe { words.add(at as usize * 4 + i).read_volatile() };
+                whole_shape([word(0), word(1), word(2)], many)
+            })
+        })
+    }
+}
+
+/// `lost`: corners that are no numbers. `key`: zero when the program has not run. `spread`: two corners differ.
+#[cfg(all(feature = "ray-query", any(target_os = "macos", target_os = "ios")))]
+fn whole_shape([lost, key, spread]: [u32; 3], many: bool) -> bool {
+    lost == 0 && (key == 0 || spread != 0 || !many)
+}
+
+#[cfg(all(test, feature = "ray-query", any(target_os = "macos", target_os = "ios")))]
+#[test]
+fn a_shape_is_whole_as_the_page_sees_it() {
+    for (words, many, whole) in [([0, 0, 0], true, true), ([1, 5, 1], false, false), ([0, 5, 1], true, true),
+        ([0, 5, 0], true, false), ([0, 5, 0], false, true)] {
+        assert_eq!(whole_shape(words, many), whole, "{words:?}");
+    }
+}
+
+/// The rays behind this go once the builds before it are known to have succeeded and no shape is broken.
+#[cfg(all(feature = "ray-query", any(target_os = "macos", target_os = "ios")))]
+pub(crate) fn confirm_rays(queue: &wgpu::Queue, failures: u64, built: wgpu::hal::metal::Built,
+        whole: impl FnOnce() -> bool + Send + 'static) {
+    metal_queue(queue, |queue| queue.confirm_rays(failures, built, whole));
+}
+
+/// Whether what is recorded should be submitted before more is. Every pass is a command buffer of its own, Metal makes no
+/// more than 4096 of them, and the rays of one view can take half of those when they go in small tiles.
+pub(crate) fn is_crowded(_queue: &wgpu::Queue) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    return metal_queue(_queue, |queue| queue.is_crowded()) == Some(true);
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    false
+}
+
+/// The page has recorded a frame, and [`frame_over`] will follow.
+pub(crate) fn expect_frame(_queue: &wgpu::Queue) {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    metal_queue(_queue, |queue| queue.expect_frame());
+}
+
+/// Everything of a frame is submitted, and its image presented.
+pub(crate) fn frame_over(_queue: &wgpu::Queue) {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        #[cfg(all(feature = "gpu-fault-test", target_os = "macos"))]
+        let text = waited_text();
+        #[cfg(not(all(feature = "gpu-fault-test", target_os = "macos")))]
+        let text = String::new();
+        metal_queue(_queue, |queue| {
+            if queue.has_line() {
+                return queue.end_frame(text);
+            }
+            #[cfg(all(feature = "gpu-fault-test", target_os = "macos"))]
+            wgpu::hal::metal::end_frame(text);
+        });
+    }
+}
+
+/// With the frame the page is about to record, no more than two are on their way.
+pub(crate) fn pace(_queue: &wgpu::Queue) {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    metal_queue(_queue, |queue| queue.wait_frames(1));
+}
+
+/// Waits until every submitted command buffer has reported, so that [`metal_faults`] misses none of them.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) fn settle_metal(device: &wgpu::Device) {
+    // SAFETY: as above.
+    if let Some(device) = unsafe { device.as_hal::<wgpu::hal::api::Metal>() } {
+        device.settled_gpu_faults();
+    }
 }
 
 /// Called only at the boundary between Android pages, once the previous

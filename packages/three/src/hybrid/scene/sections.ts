@@ -85,9 +85,47 @@ export class PositionGroups {
   }
 }
 
+const read = new WeakMap<object, number>();
+/** Whether the script still has the values of an attribute, or had them when they were first asked for. A page can drop them
+ * after their upload. What rays need of a mesh is made from them, and an empty list reads as zeros: a wall whose triangles
+ * all lie in one point keeps the GPU busy for minutes. */
+export function hasValues(a: THREE.BufferAttribute | THREE.InterleavedBufferAttribute) {
+  const data = a instanceof THREE.InterleavedBufferAttribute ? a.data : a;
+  if (read.get(data) === data.version) return true;
+  const { array, count } = data as { array: ArrayLike<number> | null; count: number };
+  if (!array || array.length < count * (data instanceof THREE.BufferAttribute ? data.itemSize : data.stride)) return false;
+  read.set(data, data.version);
+  return true;
+}
+
+const shapes = new WeakMap<object, { version: number; broken: boolean; flat: boolean }>();
+/** Corners that are no numbers, or a mesh that has shrunk to one point. The boxes of an acceleration structure say nothing
+ * then: a ray tests every triangle, or never comes to an end. One scan for each upload. */
+function shapeIssue(mesh: THREE.Mesh, p: THREE.BufferAttribute | THREE.InterleavedBufferAttribute) {
+  const data = p instanceof THREE.InterleavedBufferAttribute ? p.data : p;
+  let shape = shapes.get(data);
+  if (!shape || shape.version !== data.version) {
+    let sum = 0, flat = p.count > FEW_CORNERS;
+    const x = p.getX(0), y = p.getY(0), z = p.getZ(0);
+    for (let i = 0; i < p.count; i++) {
+      const a = p.getX(i), b = p.getY(i), c = p.getZ(i);
+      sum += 0 * a + 0 * b + 0 * c;
+      flat &&= a === x && b === y && c === z;
+    }
+    shapes.set(data, shape = { version: data.version, broken: sum !== 0, flat });
+  }
+  if (shape.broken) return "position-not-finite";
+  // A vertex program can spread corners that all start in one point.
+  const own = (m?: THREE.Material) => !!m && (separatePositions(m) || !!(m as Surface).vertexNode || ownVertices(m));
+  if (shape.flat && !(Array.isArray(mesh.material) ? mesh.material.some(own) : own(mesh.material))) return "position-one-point";
+}
+const FEW_CORNERS = 96;
+
 const indexBounds = new WeakMap<THREE.BufferAttribute, { version: number; max: number }>();
 
-export function geometryIssue(mesh: THREE.Mesh) {
+/** `traced`: rays meet the mesh. What only the camera draws needs no look at all its corners, which takes milliseconds a
+ *  frame where a large one is written again for each. */
+export function geometryIssue(mesh: THREE.Mesh, traced = mesh.userData.threeRTTraced !== false) {
   const g = mesh.geometry, p = g.getAttribute("position"), index = g.index;
   if (g.indirect) return "indirect-draw";
   if ((mesh as THREE.BatchedMesh).isBatchedMesh) return "batched-mesh";
@@ -99,11 +137,15 @@ export function geometryIssue(mesh: THREE.Mesh) {
   if (!(p instanceof THREE.BufferAttribute || p instanceof THREE.InterleavedBufferAttribute) || p.itemSize < 3 || p.itemSize > width ||
       (p instanceof THREE.StorageBufferAttribute && width < 4) || p instanceof THREE.InstancedBufferAttribute ||
       p.count < 3 || !Number.isInteger(p.count)) return "position-attribute";
+  // A program on the GPU writes those of a storage buffer. The script has none to look at.
+  if ((!stored(p) && !hasValues(p)) || (index && !hasValues(index))) return "dropped-values";
+  const shape = traced && !stored(p) && shapeIssue(mesh, p);
+  if (shape) return shape;
   if (!index) return;
   if (index.itemSize !== 1 || index instanceof THREE.StorageBufferAttribute ||
       !(index.array instanceof Uint16Array || index.array instanceof Uint32Array)) return "index-format";
   // The host has checked what it has read.
-  if (isStreamed(g)) return;
+  if (isStreamed(g) || !traced) return;
   // Reject corrupt BLAS inputs before uploading. One scan per static upload.
   let bounds = indexBounds.get(index);
   if (!bounds || bounds.version !== index.version || index.usage === THREE.DynamicDrawUsage) {
@@ -113,6 +155,23 @@ export function geometryIssue(mesh: THREE.Mesh) {
     indexBounds.set(index, bounds);
   }
   if (bounds.max >= p.count) return "index-out-of-bounds";
+}
+
+/** A material class with a vertex program of its own. Only the camera's pass and the G-buffer can run it. */
+export function ownVertices(material: THREE.Material) {
+  const m = material as THREE.NodeMaterial;
+  return !!m.isNodeMaterial && m.setupPosition !== THREE.NodeMaterial.prototype.setupPosition;
+}
+
+/** Whether the camera can draw it in the light of the rays although no ray meets it. The G-buffer then has it from its own
+ *  vertex and coverage graphs, so it needs neither positions on the CPU nor an acceleration structure. */
+export function receivesOnly(mesh: THREE.Mesh, material: THREE.Material) {
+  const m = material as Surface, g = mesh.geometry;
+  return m.visible && !m.transparent && m.depthWrite && m.depthTest && m.colorWrite && !m.stencilWrite && !m.polygonOffset &&
+    m.blending === THREE.NormalBlending && !transmits(m) && !m.vertexNode && !m.geometryNode && !m.depthNode && !m.displacementMap &&
+    !(m.fragmentNode && cutout(m)) && !m.userData.threeRTComposite && !m.userData.threeRTDecal &&
+    !mesh.userData.threeRTComposite && !mesh.userData.threeRTDecal && !!g.getAttribute("position") &&
+    !(mesh instanceof THREE.SkinnedMesh && (!mesh.skeleton || !g.hasAttribute("skinIndex") || !g.hasAttribute("skinWeight")));
 }
 
 export type BlendLayer = "normal" | "node" | "additive" | "multiply" | "subtract" | "custom";

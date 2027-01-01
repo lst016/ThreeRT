@@ -36,6 +36,19 @@ interface Vertices {
   deforming: boolean | "skin";
 }
 
+const broken = new WeakSet<THREE.Object3D>();
+/** A copy that is scaled to nothing is hidden on purpose. One that is not a number is a mistake: it is left out, and told of once. */
+function warnBroken(o: THREE.Mesh, i: number) {
+  if (broken.has(o)) return;
+  // A pool hides many copies in one frame, so nothing is allocated for them.
+  const world = o.matrixWorld.elements, own = o instanceof THREE.InstancedMesh ? o.instanceMatrix.array : undefined;
+  let sum = 0;
+  for (let k = 0; k < 16; k++) sum += 0 * world[k] + (own ? 0 * own[i * 16 + k] : 0);
+  if (sum === 0) return;
+  broken.add(o);
+  console.warn(`ThreeRT: copy ${i} of "${o.name || o.type}" is left out, its matrix holds a value that is not finite.`);
+}
+
 export class Placing {
   readonly geometry: RayGeometry;
   /** What every mesh was in the last frame. */
@@ -213,6 +226,7 @@ export class Placing {
       if (slot === CHANGED) {
         const there = this.find(i, instances);
         if (record) record.slots[i] = there ? 0 : -1;
+        if (!there) warnBroken(mesh.draw.o, i);
         if (there) for (const reader of active) reader.change(mesh, i);
       } else if (slot >= 0) {
         const first = i;
@@ -257,6 +271,7 @@ export class Placing {
       }
       if (!this.find(i, instances)) {
         if (record) record.slots[i] = -1;
+        warnBroken(mesh.draw.o, i);
         continue;
       }
       const shape = batched?.shapes[i], { index } = vertices;
@@ -315,6 +330,7 @@ export class Placing {
       if (!(flags & DIRTY_VALID)) {
         if (gpu && slot >= 0) this.leave(slot, host);
         record.setSlot(i, -1);
+        warnBroken(draw.o, i);
         continue;
       }
       const turned = (flags & DIRTY_TRANSFORM) !== 0 || slot < 0;

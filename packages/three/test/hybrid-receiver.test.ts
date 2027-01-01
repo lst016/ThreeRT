@@ -4,6 +4,7 @@ import { test } from "node:test";
 import * as T from "three/webgpu";
 import { context, Fn, time, uniform, vec3, vec4, viewportTexture } from "three/tsl";
 import { NormalMaterials, paneMRT } from "../src/hybrid/passes/surfaces/prepass.ts";
+import { ANY_SURFACE } from "../src/hybrid/scene/sections.ts";
 import { HitTextures } from "../src/hybrid/tables/textures/surface.ts";
 import { ownsEnvironment, reflectionInput, lightUse, packReceiver, receiverRoughness, skyRatio, tracedSky, usesLight, zeroReflection } from "../src/hybrid/shared/receiver.ts";
 import { knownReach } from "../src/hybrid/tables/lights/lights.ts";
@@ -219,6 +220,54 @@ test("coated cutouts preserve their source graph, motion and custom shadow origi
   normals.end();
   normals.dispose();
   m.dispose();
+  g.dispose();
+});
+
+test("a mesh that no ray meets says how far its rays pass what stands for it", () => {
+  const normals = new NormalMaterials(), g = new T.PlaneGeometry(), m = new T.MeshStandardNodeMaterial();
+  const mesh = (start?: number, traced?: boolean) => {
+    const o = new T.Mesh(g, m);
+    if (traced !== undefined) o.userData.threeRTTraced = traced;
+    if (start !== undefined) o.userData.threeRTRayStart = start;
+    return o;
+  };
+  // Where its number goes, in the attachment for whole numbers and in the one that it shares with the materials' origins.
+  const numberOf = (o: T.Object3D, vertices?: { delta?: T.Node<"vec3"> }) => {
+    const { mrtNode } = normals.get(m, g, false, undefined, false, vertices, o);
+    if (!mrtNode?.has("shadowDelta")) return;
+    const values: number[] = [];
+    mrtNode.get("shadowDelta").traverse(n => { if ((n as { isConstNode?: boolean }).isConstNode) values.push((n as unknown as { value: number }).value); });
+    return Math.max(...values.filter(v => typeof v === "number" && v !== 4194304));
+  };
+  for (const scalar of [true, false]) {
+    normals.leavesProxies = true;
+    normals.begin(surfaceLayout({ origins: true, vertexMotion: true, scalar }));
+    const soldier = mesh(0.45, false), other = mesh(0.45, false), tree = mesh(1.2, false);
+    assert.equal(numberOf(soldier), ANY_SURFACE - 9);
+    assert.equal(numberOf(tree), ANY_SURFACE - 24);
+    assert.equal(numberOf(mesh(undefined, false)), ANY_SURFACE);
+    assert.equal(numberOf(soldier, { delta: vec3(0.1) }), ANY_SURFACE - 9, "one that moves its vertices too");
+    // The materials are few: one for each distance.
+    const guide = (o: T.Object3D) => normals.get(m, g, false, undefined, false, undefined, o);
+    assert.equal(guide(soldier), guide(other));
+    assert.equal(new Set([soldier, tree, mesh(0.45), mesh(0.45, true)].map(guide)).size, 3);
+    // Whatever the rays meet itself writes nothing, and neither does anything without a tolerance or an attachment.
+    assert.equal(numberOf(mesh(0.45)), undefined);
+    normals.leavesProxies = false;
+    assert.equal(numberOf(soldier), undefined);
+    normals.leavesProxies = true;
+    normals.begin(surfaceLayout({ vertexMotion: true }));
+    assert.equal(numberOf(soldier), undefined);
+  }
+  // An origin of the material's own stays.
+  const own = new T.MeshStandardNodeMaterial();
+  own.receivedShadowPositionNode = vec3(2, 1, 0);
+  normals.begin(surfaceLayout({ origins: true, vertexMotion: true }));
+  const drawn = [mesh(0.45, false), mesh()].map(o => normals.get(own, g, false, undefined, false, undefined, o));
+  assert.equal(drawn[0], drawn[1]);
+  assert.ok(drawn[0].mrtNode?.has("shadowDelta"));
+  normals.end();
+  normals.dispose();
   g.dispose();
 });
 

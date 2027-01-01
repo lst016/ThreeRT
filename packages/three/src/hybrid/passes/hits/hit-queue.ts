@@ -168,7 +168,7 @@ export class HitQueue {
       values: buffer(values * valueBytes),
       order: buffer(capacity * orderBytes),
       tiles: buffer(count * alignment, GPUBufferUsage.UNIFORM),
-      indirect: buffer(indirectBytes, GPUBufferUsage.INDIRECT),
+      indirect: buffer(indirectBytes, GPUBufferUsage.INDIRECT | GPUBufferUsage.STORAGE),
     };
     this.bytes = Object.values(storage).reduce((sum, b) => sum + b.size, 0);
     const data = new Uint32Array(count * alignment / 4);

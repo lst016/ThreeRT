@@ -444,7 +444,7 @@ export function createHybridPass(renderer: THREE.WebGPURenderer, options: Hybrid
   checkHybridOptions(options);
   const backend = nativeBackend(renderer);
   const device = backend.device;
-  const rays = device?.createRayScene?.();
+  let rays = device?.createRayScene?.();
   // A --js-only update may be running in a host with the old shared BRDF
   // library. Never submit a compute module with missing functions.
   const bounces = (options.diffuseSamples ?? 0) >= 1 || (options.reflectionSamples ?? 0) >= 1;
@@ -455,14 +455,48 @@ export function createHybridPass(renderer: THREE.WebGPURenderer, options: Hybrid
   let inspector =
     options.diagnostics || options.debugView ? new HybridInspector(options.debugView === "coverage") : undefined;
   let pass: VisibilityPass | null = null;
-  if (device && rays && !stale) {
+  // What the page set, for a pass created later
+  const set: {
+    directSpecular?: boolean; diffuse?: boolean; specular?: boolean; reserved?: number; viewScale?: number | null; rayShare?: number;
+  } = {};
+  function create() {
+    if (!device || !rays) return;
     try {
       pass = new VisibilityPass(renderer, options, backend, device, rays, inspector);
     } catch (error) {
       rays.destroy();
-      inspector?.dispose();
       throw error;
     }
+    if (set.directSpecular !== undefined) pass.setDirectSpecularVisible(set.directSpecular);
+    if (set.diffuse !== undefined) pass.diffuseVisibility.value = set.diffuse ? 1 : 0;
+    if (set.specular !== undefined) pass.specularVisibility.value = set.specular ? 1 : 0;
+    if (set.reserved !== undefined) pass.reserveGpuTime(set.reserved);
+    if (set.viewScale !== undefined) pass.setViewScale(set.viewScale);
+    if (set.rayShare !== undefined) pass.setRayShare(set.rayShare);
+  }
+  try {
+    if (!stale) create();
+  } catch (error) {
+    inspector?.dispose();
+    throw error;
+  }
+  const available = pass !== null;
+  let generation = available ? device?.rayStatus?.().generation : undefined;
+  // After an interrupted frame neither the acceleration structures nor what was traced with them (histories, caches)
+  // can be relied on: the whole pass goes, and a new one comes once the GPU has recovered.
+  function gpuIssue(): RasterReason | null {
+    if (!available || !device?.rayStatus) return null;
+    const status = device.rayStatus();
+    if (pass && (status.issue || status.generation !== generation)) {
+      pass.dispose();
+      pass = null;
+    }
+    generation = status.generation;
+    if (!pass && !status.issue) {
+      rays = device.createRayScene!();
+      create();
+    }
+    return status.issue;
   }
   const releaseSources = retainShadowSources(renderer);
   // Use one eligibility check for explicit compilation and presentation.
@@ -478,37 +512,43 @@ export function createHybridPass(renderer: THREE.WebGPURenderer, options: Hybrid
     return pass.viewIssue(camera);
   }
   return {
-    available: pass !== null,
+    available,
     // Standard camera lighting only. Switching this diagnostic rebuilds
     // the light graph and clears display history.
     setDirectSpecularVisible(visible: boolean) {
       if (disposed) throw new Error("Hybrid pass has been disposed");
+      set.directSpecular = visible;
       pass?.setDirectSpecularVisible(visible);
     },
     setIndirectDiffuseVisible(visible: boolean) {
       if (disposed) throw new Error("Hybrid pass has been disposed");
+      set.diffuse = visible;
       if (pass) pass.diffuseVisibility.value = visible ? 1 : 0;
     },
     setIndirectSpecularVisible(visible: boolean) {
       if (disposed) throw new Error("Hybrid pass has been disposed");
+      set.specular = visible;
       if (pass) pass.specularVisibility.value = visible ? 1 : 0;
     },
-    bounceAvailable: pass !== null,
+    bounceAvailable: available,
     /** The time of a frame that is not for this pass, see reservedGpuMs. */
     reserveGpuTime(milliseconds: number) {
       if (disposed) throw new Error("Hybrid pass has been disposed");
       gpuTime(milliseconds);
+      set.reserved = milliseconds;
       pass?.reserveGpuTime(milliseconds);
     },
     /** The view at a share of its finest scale instead of what targetFps finds, or null for that again. */
     setViewScale(share: number | null) {
       if (disposed) throw new Error("Hybrid pass has been disposed");
-      pass?.setViewScale(share === null ? null : part(share));
+      set.viewScale = share === null ? null : part(share);
+      pass?.setViewScale(set.viewScale);
     },
     /** A share of the rays the options ask for, at least one of each kind. */
     setRayShare(share: number) {
       if (disposed) throw new Error("Hybrid pass has been disposed");
-      pass?.setRayShare(part(share));
+      set.rayShare = part(share);
+      pass?.setRayShare(set.rayShare);
     },
     get diagnostics() {
       return inspector?.report ?? null;
@@ -546,7 +586,7 @@ export function createHybridPass(renderer: THREE.WebGPURenderer, options: Hybrid
       if (disposed) throw new Error("Hybrid pass has been disposed");
       inspector?.begin();
       Object.assign(stats, emptyStats());
-      stats.rasterReason = rasterReason(this.enabled, scene, camera);
+      stats.rasterReason = (this.enabled ? gpuIssue() : null) ?? rasterReason(this.enabled, scene, camera);
       if (!stats.rasterReason && pass) {
         try {
           stats.rasterReason = pass.render(scene, camera, stats);

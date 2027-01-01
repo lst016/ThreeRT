@@ -40,7 +40,7 @@ fn readCell${step}(logical: vec2i, size: vec2u) -> Cell${step} {
   cell.normal = surface.xyz;
 ${shadows ? `
   ${lightSlots ? `let lights = lightsNow(q);
-  ` : ""}${unrolled("i", viewLayers(lightSlots), `cell.shadows[i] = pack4x8unorm(textureLoad(raw, q / stride, i, 0));${lightSlots ? " cell.lights[i] = lights[i];" : ""}`)}` : ""}${indirect || reflections ? `
+  ` : ""}${unrolled("i", viewLayers(lightSlots), `cell.shadows[i] = pack4x8unorm(textureLoad(raw, q / shadowStride, i, 0));${lightSlots ? " cell.lights[i] = lights[i];" : ""}`)}` : ""}${indirect || reflections ? `
   let diffuse = textureLoad(diffuseIn, q / receiverStride, 0);` : ""}${indirect ? `
   cell.diffuse = pack(diffuse);` : ""}${reflections ? `
   cell.sent = diffuse.a;

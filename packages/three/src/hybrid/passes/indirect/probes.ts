@@ -1,6 +1,5 @@
 /// <reference types="@webgpu/types" />
 import { raysWGSL, shadowQuery } from "../hits/alpha.ts";
-import { counterWGSL } from "../../shared/counters.ts";
 import type { Resources } from "../../graph/graph.ts";
 import type { HybridStats } from "../../settings/options.ts";
 import { lightPastWGSL, previousPoseWGSL } from "../history/history.ts";
@@ -32,6 +31,9 @@ const worldOf = (spacing: number) => spacing > closest ? coarseWorld : surfaceWo
 const resolution = 8;
 const texels = resolution * resolution;
 const extraSamples = 8;
+/** Frames in which every direction of a probe has a ray once. */
+import type { ProbeTurns } from "../../shared/program.ts";
+export type { ProbeTurns };
 // In this order. The world probes come between the places of the probes and
 // their rays, which end where the light of the world probes takes over.
 const steps = [
@@ -96,7 +98,7 @@ export class ScreenProbes implements Feature {
       this.buffer = this.device.createBuffer({ label: "ThreeRT screen probes", size,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
     }
-    this.indirect ??= this.device.createBuffer({ size: 12, usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST });
+    this.indirect ??= this.device.createBuffer({ size: 12, usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     return { probeTable: graph.import("screen probes", this.buffer), worldTable: this.world.table(graph) };
   }
 
@@ -172,6 +174,8 @@ struct ProbeTable {
 @group(0) var<storage, read_write> probeTable: ProbeTable;
 const PROBE_SPACING = ${view.probeSpacing}u;
 const PROBE_FAR = 65504.0;
+// In place of the distance of a hit: this direction had no ray in this frame, and its light is that of the last one.
+const PROBE_WAITS = -2.0;
 const PROBE_LEAST = 0.01;
 const PROBE_DEPTH_WEIGHT = -10000.0;
 
@@ -262,7 +266,8 @@ fn probesAround(p: vec2i, at: Probe, size: vec2u) -> ProbeSet {
     let tile = corner.y * grid.x + corner.x;
     index[i] = tile;
     if (weights[i] < PROBE_LEAST) {
-      for (var k = 0u; k < atomicLoad(&probeTable.slots[tile].added); k++) {
+      let added = min(atomicLoad(&probeTable.slots[tile].added), ${extraSamples}u);
+      for (var k = 0u; k < added; k++) {
         let other = probeTable.slots[tile].list[k];
         let w = probeAddedWeight(vec2f(p), at, probeTable.slots[other].probes[probeNow()]);
         if (w.x > weights[i]) { weights[i] = w.x; fallback[i] = w.y; index[i] = other; }
@@ -362,7 +367,7 @@ fn probeCountBefore(image: texture_2d<f32>, p: vec2i, motion: vec2f) -> ProbeCou
 }
 `;
 
-const passesWGSL = /* wgsl */ `
+const passesWGSL = (turns: ProbeTurns) => /* wgsl */ `
 @compute @workgroup_size(64)
 fn placeProbes(@builtin(global_invocation_id) id: vec3u) {
   let size = textureDimensions(depth);
@@ -423,7 +428,8 @@ fn spawnProbes(@builtin(global_invocation_id) id: vec3u) {
   let tiles = grid.x * grid.y;
   if (place >= tiles / 2u) { return; }
   probeTable.slots[tiles + place].probes[probeNow()] = at;
-  probeTable.slots[index].list[atomicAdd(&probeTable.slots[index].added, 1u)] = tiles + place;
+  let k = atomicAdd(&probeTable.slots[index].added, 1u);
+  if (k < ${extraSamples}u) { probeTable.slots[index].list[k] = tiles + place; }
 }
 @compute @workgroup_size(1)
 fn settleProbes() {
@@ -498,7 +504,9 @@ fn probeNeighbours(index: u32, texel: u32, own: vec4f, pass_: u32) -> vec3f {
   // Where the history gets shorter, more of the probes around stand in for it.
   let moving = probeTable.slots[index].moving > 0.01;
   let relaxed = moving || probeTable.slots[index].fresh != 0u;
-  var sum = select(vec4f(0), vec4f(own.rgb, 1.0), own.w >= 0.0);
+  ${turns > 1 ? `// The last frame speaks for a direction whose turn it is not, except where something moves.
+  var sum = select(vec4f(0), vec4f(own.rgb, 1.0), own.w >= 0.0 || (own.w == PROBE_WAITS && !moving));`
+    : "var sum = select(vec4f(0), vec4f(own.rgb, 1.0), own.w >= 0.0);"}
   for (var i = 0u; i < select(4u, 12u, moving); i++) {
     let at = vec2i(tile) + PROBES_AROUND[i];
     if (any(at < vec2i(0)) || any(at >= vec2i(grid))) { continue; }
@@ -520,7 +528,8 @@ fn probeNeighbours(index: u32, texel: u32, own: vec4f, pass_: u32) -> vec3f {
       w *= 1.0 - saturate(angle / (10.0 * PI / 180.0));
     }
     sum += vec4f(light.rgb, 1.0) * w;
-  }
+  }${turns > 1 ? `
+  if (sum.w <= 1e-6) { return own.rgb; }` : ""}
   return sum.rgb / max(sum.w, 1e-6);
 }
 ${[["traced", "scratch"], ["scratch", "traced"], ["traced", "kept[probeNow()]"]].map(([from, to], i) => `
@@ -558,7 +567,10 @@ fn sumProbes(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_inde
 
 `;
 
-const traceWGSL = (leaves: boolean) => /* wgsl */ `
+// With turns, the lanes after the rays of a probe have nothing to do, and the order starts with the directions that wait.
+const traceWGSL = (leaves: boolean, turns: ProbeTurns) => {
+  const count = turns > 1 ? "rays" : `${texels}u`, first = turns > 1 ? `${texels}u - rays + ` : "";
+  return /* wgsl */ `
 // The brightest light of one ray, as bright as ten on the screen.
 fn probeCeiling() -> f32 { return onScreen(10.0); }
 var<workgroup> probeChance: array<f32, 64>;
@@ -579,8 +591,8 @@ fn hitSpeed(p: vec3f, slot: u32) -> f32 {
   return stepLength(moved.x, moved.y, moved.z, p, vec4f(p, 1));
 }
 
-// The light from a direction in the last frame.
-fn probeBefore(probe: Probe, texel: u32) -> f32 {
+// The light from a direction in the last frame, and the share of the probes around that had it.
+fn probeBefore(probe: Probe, texel: u32) -> vec4f {
   let now = probeNow();
   let size = vec2f(textureDimensions(depth));
   let old = probeTable.views[1u - now];
@@ -601,22 +613,42 @@ fn probeBefore(probe: Probe, texel: u32) -> f32 {
   if (sum.w < 4.0) {
     // The world probes fill in what no probe of that frame knows.
     let level = worldLevel(probe.position);
-    if (level >= ${surfaceWorld.levels}u) { return 1.0; }
+    if (level >= ${surfaceWorld.levels}u) { return vec4f(1, 1, 1, 0); }
     let inside = progressivePoint(0u, 1u, vec2u(probePixel(probe) / PROBE_SPACING), 41u);
     let d = probeDirection((vec2f(vec2u(texel % ${resolution}u, texel / ${resolution}u)) + inside) / ${resolution}.0);
     light += worldLight(probe.position, d, level).rgb * (1.0 - sum.w / 4.0);
   }
-  return probeLuminance(light);
+  return vec4f(light, sum.w / 4.0);
 }
+${turns > 1 ? `
+var<workgroup> probeRecall: array<vec4f, 64>;
+// A probe and those beside it have different directions in turn, so that each finds the others' light around it. The turn
+// also shifts with every round of the jitter, or a place would always see the same directions.
+fn probeTurn(texel: u32, tile: vec2u) -> bool {
+  let at = vec2u(texel % ${resolution}u, texel / ${resolution}u) ^ tile;
+  let turn = params.frame + params.frame / 8u;
+  return ${turns === 2 ? "((at.x ^ at.y ^ turn) & 1u) == 0u" : "(((at.x & 1u) | ((at.y & 1u) << 1u)) ^ (turn & 3u)) == 0u"};
+}` : ""}
 
-// Where a ray goes: to a texel, and to which quarter of it, or with four to anywhere in it.
+// Where a ray goes: to a texel, and to which quarter of it, or with four to anywhere in it.${turns > 1 ? " With five it waits for its turn." : ""}
 struct ProbeAim { texel: u32, part: u32 }
+${turns > 1 ? `// The light of the last frame, where the lanes of a probe find it.
+fn recallProbe(probe: Probe, lit: bool, lane: u32) {
+  var recall = vec4f(0);
+  if (lit) { recall = probeBefore(probe, lane); }
+  probeRecall[lane] = recall;
+}
+// New pixels and a surface that the last frame did not know get every direction at once.
+fn wholeProbe(index: u32) -> bool { return probeTable.slots[index].fresh != 0u || probeRecall[0].w < 0.25; }` : ""}
 fn aimProbe(index: u32, probe: Probe, lit: bool, lane: u32) -> ProbeAim {
-  if (lit) { probeChance[lane] = probeBefore(probe, lane); }
+  ${turns > 1 ? `recallProbe(probe, lit, lane);
+  probeChance[lane] = probeLuminance(probeRecall[lane].rgb);` : "if (lit) { probeChance[lane] = probeLuminance(probeBefore(probe, lane).rgb); }"}
   workgroupBarrier();
   var total = 0.0;
   for (var i = 0u; i < 64u; i++) { total += probeChance[i]; }
   let before = probeChance[lane] / max(total, 1e-4);
+  ${turns > 1 ? `let whole_ = wholeProbe(index);
+  let rays = select(${texels / turns}u, ${texels}u, whole_);` : ""}
   workgroupBarrier();
   if (lit) {
     var along = probeBasis(probeDirection((vec2f(vec2u(lane % ${resolution}u, lane / ${resolution}u)) + 0.5) / ${resolution}.0));
@@ -624,7 +656,9 @@ fn aimProbe(index: u32, probe: Probe, lit: bool, lane: u32) -> ProbeAim {
     for (var i = 0u; i < 9u; i++) { chance += probeTable.slots[index].lobe[i] * along[i]; }
     chance = max(chance, 0.0);
     // Darkness alone never removes a ray.
-    probeChance[lane] = max(chance * before * 64.0, select(0.0, PROBE_LEAST_CHANCE, chance >= PROBE_LEAST_CHANCE));
+    probeChance[lane] = max(chance * before * 64.0, select(0.0, PROBE_LEAST_CHANCE, chance >= PROBE_LEAST_CHANCE));${turns > 1 ? `
+    // Those that wait come first in the order.
+    if (!whole_ && !probeTurn(lane, probeTile(index, probe))) { probeChance[lane] = -1.0; }` : ""}
   }
   workgroupBarrier();
   var smaller = 0u;
@@ -634,13 +668,14 @@ fn aimProbe(index: u32, probe: Probe, lit: bool, lane: u32) -> ProbeAim {
   probeOrder[smaller] = lane;
   workgroupBarrier();
   // Three directions that do not matter give their rays to the one that matters most.
+  ${turns > 1 ? "if (lane >= rays) { return ProbeAim(0u, 5u); }" : ""}
   let merge = lane / 3u;
-  let split = 63u - lane;
-  if (merge * 3u + 2u < 63u - merge && probeChance[probeOrder[merge * 3u + 2u]] < PROBE_LEAST_CHANCE) {
+  let split = ${count} - 1u - lane;
+  if (merge * 3u + 2u < ${count} - 1u - merge && probeChance[probeOrder[${first}merge * 3u + 2u]] < PROBE_LEAST_CHANCE) {
     return ProbeAim(probeOrder[63u - merge], lane % 3u + 1u);
   }
-  if (split * 3u + 2u < 63u - split && probeChance[probeOrder[min(split * 3u + 2u, 63u)]] < PROBE_LEAST_CHANCE) { return ProbeAim(probeOrder[lane], 0u); }
-  return ProbeAim(probeOrder[lane], 4u);
+  if (split * 3u + 2u < ${count} - 1u - split && probeChance[probeOrder[min(${first}split * 3u + 2u, 63u)]] < PROBE_LEAST_CHANCE) { return ProbeAim(probeOrder[${first}lane], 0u); }
+  return ProbeAim(probeOrder[${first}lane], 4u);
 }
 // In texels.
 fn probeSpot(aim: ProbeAim, tile: vec2u) -> vec2f {
@@ -656,7 +691,10 @@ fn probeOrigin(probe: Probe) -> vec3f {
   return ${leaves ? "rayOrigin(pixel, size, z, probe.position, probe.normal, bias)" : "probe.position + probe.normal * bias"};
 }
 fn beginProbe(probe: Probe, ray: u32) {
-  beginPath(probePixel(probe) / u32(stride), ray, false, 1.0, true);
+  let cell = probePixel(probe) / u32(stride);
+  beginPath(cell, ray, false, 1.0, true);${turns > 1 ? `
+  // Each direction has fewer rays to ask for its cell, so the tiles take their turns sooner.
+  pathTrains = (pcg((cell.x / 8u) ^ pcg(cell.y / 8u)) + params.frame) % ${8 / turns}u == 0u;` : ""}
   pathStart = probe.position;
   pathLevel = worldLevel(probe.position);
   pathReach = select(0.0, worldReach(pathLevel), pathLevel < ${surfaceWorld.levels}u);
@@ -689,25 +727,26 @@ fn gatherProbe(aim: ProbeAim, at: vec2f, tile: vec2u, hit: vec4f, moves: bool) {
   // Zero is no ray yet, so store how close the hit is.
   atomicMax(&probeGathered[target_][4], 0xffffffffu - bitcast<u32>(min(hit.w, PROBE_FAR)));
 }
-fn keepProbe(index: u32, lane: u32) {
+fn keepProbe(index: u32, lit: bool, lane: u32) {
   workgroupBarrier();
-  var result = vec4f(0, 0, 0, -1);
+  var result = ${turns > 1 ? "select(vec4f(0, 0, 0, -1), vec4f(probeRecall[lane].rgb, PROBE_WAITS), lit && !wholeProbe(index))" : "vec4f(0, 0, 0, -1)"};
   if (atomicLoad(&probeGathered[lane][3]) > 0u) {
     let sum = vec3f(vec3u(atomicLoad(&probeGathered[lane][0]), atomicLoad(&probeGathered[lane][1]), atomicLoad(&probeGathered[lane][2])));
     result = vec4f(sum * (probeCeiling() / 67108000.0), bitcast<f32>(0xffffffffu - atomicLoad(&probeGathered[lane][4])));
   }
   probeTable.slots[index].traced[lane] = pack(result);
-  if (lane == 0u) { probeTable.slots[index].moving = f32(atomicLoad(&probeMoving)) / 256.0; }
+  if (lane == 0u) { probeTable.slots[index].moving = f32(atomicLoad(&probeMoving)) / ${turns > 1 ? `select(${4 * texels / turns}.0, ${4 * texels}.0, wholeProbe(index))` : "256.0"}; }
 }
 `;
+};
 
-const inlineWGSL = /* wgsl */ `
+const inlineWGSL = (turns: ProbeTurns) => /* wgsl */ `
 @compute @workgroup_size(64)
 fn traceProbes(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
   let probe = probeTable.slots[group.x].probes[probeNow()];
   let lit = probe.depth > 0.0;
   let aim = aimProbe(group.x, probe, lit, lane);
-  if (lit) {
+  if (lit${turns > 1 ? " && aim.part < 5u" : ""}) {
     let tile = probeTile(group.x, probe);
     let at = probeSpot(aim, tile);
     let d = probeDirection(at / ${resolution}.0);
@@ -717,13 +756,13 @@ fn traceProbes(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_in
     let found = hit.w > 0.0;
     gatherProbe(aim, at, tile, vec4f(hit.rgb, select(probeEnd(), hit.w, found)), found && probeMoves(probe, origin + d * hit.w, pathSlot));
   }
-  keepProbe(group.x, lane);
+  keepProbe(group.x, lit, lane);
 }
 `;
 
 // The same in three passes. Every probe is a cell of the queue. What the first pass knows of a ray waits for the last
 // one in place of its light.
-const queuedWGSL = (view: ViewProgram) => /* wgsl */ `
+const queuedWGSL = (view: ViewProgram, turns: ProbeTurns) => /* wgsl */ `
 ${hitQueueWGSL("shadeProbes", !!view.coverage, true)}
 fn startPath(address: u32, mirror: bool, spread: f32, leads: bool) {
   beginProbe(probeTable.slots[cellOf(address).x].probes[probeNow()], sampleOf(address));
@@ -744,7 +783,8 @@ fn traceProbes(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_in
   let probe = probeTable.slots[index].probes[probeNow()];
   let lit = probeLit(index, probe);
   let aim = aimProbe(index, probe, lit, lane);
-  if (!lit) { return; }
+  if (!lit) { return; }${turns > 1 ? `
+  if (aim.part == 5u) { probeTable.slots[index].traced[lane] = vec2u(aim.part << 8u, 0u); return; }` : ""}
   let d = probeDirection(probeSpot(aim, probeTile(index, probe)) / ${resolution}.0);
   let origin = probeOrigin(probe);
   let cell = vec2u(index, 0u);
@@ -758,35 +798,39 @@ fn gatherProbes(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_i
   if (group.x >= rayTile.size.x) { return; }
   let index = rayTile.corner.x + group.x;
   let probe = probeTable.slots[index].probes[probeNow()];
-  if (probeLit(index, probe)) {
+  let lit = probeLit(index, probe);${turns > 1 ? `
+  recallProbe(probe, lit, lane);` : ""}
+  if (lit${turns > 1 ? " && probeTable.slots[index].traced[lane].x < (5u << 8u)" : ""}) {
     let note = probeTable.slots[index].traced[lane];
     let aim = ProbeAim(note.x & 0xffu, note.x >> 8u);
     let tile = probeTile(index, probe);
     gatherProbe(aim, probeSpot(aim, tile), tile, rayLight(sampleAddress(vec2u(index, 0u), lane)), note.y != 0u);
   }
-  keepProbe(index, lane);
+  keepProbe(index, lit, lane);
 }
 `;
 
 /** The probes on the screen and in the world: where they stand, their rays, and what they share of their light. */
-const probeRaysWGSL = (view: ViewProgram) => /* wgsl */ `
-${raysWGSL(view.paths!("probes", view.materialBinning), shadowQuery(!!view.coverage, view.shadowTint))}
+function probeRaysWGSL(view: ViewProgram) {
+  const turns = view.probeTurns ?? 1;
+  return /* wgsl */ `
+${raysWGSL(view.paths!("probes", view.materialBinning), shadowQuery(!!view.coverage, view.shadowTint), view)}
 ${pixelsWGSL(view)}
 ${lightPastWGSL}
 ${previousPoseWGSL(view.deformed)}
 ${probeCountWGSL}
 @group(0) var<storage, read> movers: array<f32>;
 @group(0) var lastGloss: texture_2d<f32>;
-${view.counters ? counterWGSL : ""}
 ${radianceWGSL(view)}
 ${probeLookupWGSL(view)}
 ${worldWGSL(worldOf(view.probeSpacing))}
 ${worldTraceWGSL(worldOf(view.probeSpacing))}
-${passesWGSL}
-${leavesProxy(view) ? rayOriginWGSL(view.origins, view.proxyTolerance) : ""}
-${traceWGSL(leavesProxy(view))}
-${view.materialBinning ? queuedWGSL(view) : inlineWGSL}
+${passesWGSL(turns)}
+${leavesProxy(view) ? rayOriginWGSL(true, view.proxyTolerance) : ""}
+${traceWGSL(leavesProxy(view), turns)}
+${view.materialBinning ? queuedWGSL(view, turns) : inlineWGSL(turns)}
 `;
+}
 
 /** How much this frame counts in the light of the probes. */
 const probeBlendWGSL = /* wgsl */ `

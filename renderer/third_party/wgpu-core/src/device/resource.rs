@@ -1019,6 +1019,23 @@ impl Device {
         maintain_result
     }
 
+    /// ThreeRT patch. The Metal backend reports a loss it found in a finished command buffer once, and lets
+    /// everything submitted count as finished from then on. Asking again lets [`Self::maintain`] release the
+    /// resources and run the callbacks that would otherwise wait for good. A backend that answers `Lost` every time
+    /// behaves as before.
+    fn after_reported_loss<T>(
+        &self,
+        ask: impl Fn() -> Result<T, hal::DeviceError>,
+    ) -> Result<T, hal::DeviceError> {
+        match ask() {
+            Err(hal::DeviceError::Lost) => {
+                self.handle_hal_error(hal::DeviceError::Lost);
+                ask()
+            }
+            result => result,
+        }
+    }
+
     /// Check the current status of the GPU and process any submissions that have
     /// finished.
     ///
@@ -1087,10 +1104,10 @@ impl Device {
                 ),
             };
 
-            let wait_result = unsafe {
+            let wait_result = self.after_reported_loss(|| unsafe {
                 self.raw()
                     .wait(self.fence.as_ref(), target_submission_index, wait_timeout)
-            };
+            });
 
             match wait_result {
                 Ok(succeeded) => Some(succeeded),
@@ -1105,7 +1122,8 @@ impl Device {
 
         // Get the currently finished submission index. This may be higher than the requested
         // wait, or it may be less than the requested wait if the wait failed.
-        let fence_value_result = unsafe { self.raw().get_fence_value(self.fence.as_ref()) };
+        let fence_value_result =
+            self.after_reported_loss(|| unsafe { self.raw().get_fence_value(self.fence.as_ref()) });
         let current_finished_submission = match fence_value_result {
             Ok(fence_value) => fence_value,
             Err(e) => {

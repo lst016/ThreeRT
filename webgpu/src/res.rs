@@ -3,8 +3,9 @@
 //! Ids are `index | generation << INDEX_BITS`: slots are reused, and a stale id (an object the
 //! page dropped whose slot now holds something else) fails the generation check instead of
 //! aliasing the new object.
-use std::sync::Arc;
 use std::ops::Range;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use crate::arguments::Arguments;
 use crate::pipelines::Later;
@@ -60,6 +61,8 @@ pub struct ViewRes {
 
 pub struct ShaderRes {
     pub module: wgpu::ShaderModule,
+    /// Its text traces rays.
+    pub rays: bool,
 }
 
 #[derive(Clone)]
@@ -73,6 +76,14 @@ pub struct RenderRes {
 pub struct ComputeRes {
     pub pipeline: Arc<Later<wgpu::ComputePipeline>>,
     pub label: Option<String>,
+    /// Of a pipeline that traces rays: it was not used yet.
+    pub untried: Option<Arc<AtomicBool>>,
+}
+
+impl ComputeRes {
+    pub fn new(pipeline: Arc<Later<wgpu::ComputePipeline>>, label: Option<String>, rays: bool) -> Self {
+        Self { pipeline, label, untried: rays.then(|| Arc::new(AtomicBool::new(true))) }
+    }
 }
 
 #[derive(Clone)]

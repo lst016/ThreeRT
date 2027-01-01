@@ -84,7 +84,7 @@ export class CutoutCells {
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
     }
     if (!this.args) {
-      this.args = device.createBuffer({ label: "Cut-out dispatch", size: 12, usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST });
+      this.args = device.createBuffer({ label: "Cut-out dispatch", size: 12, usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
       device.queue.writeBuffer(this.args, 0, new Uint32Array([0, 0, 1]));
     }
     const list = graph.import("cells behind cut-outs", this.list);

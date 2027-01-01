@@ -10,6 +10,7 @@ import { isFatLine } from "../../../lines.ts";
 import { compileLine, lineHit, segmentRange } from "../../scene/lines.ts";
 import { billboardAxes, compileNodeMaterial, translatedOffset, type TSLMaterial } from "../../../tsl.ts";
 import { geometryIssue } from "../../scene/sections.ts";
+import { reachWGSL } from "../../scene/shape-check.ts";
 import { divisor, writeAttribute } from "../../scene/attributes.ts";
 import { ParticleSets } from "./particle-sets.ts";
 import type { HybridEffect } from "../../scene/effects.ts";
@@ -250,7 +251,7 @@ function layout(plan: Plan, settings: HybridEffect): Layout | Failure {
   }
   let corners = 0;
   if (plan.translated) {
-    const invalid = geometryIssue(o as T.Mesh);
+    const invalid = geometryIssue(o as T.Mesh, true);
     if (invalid) return fail("effect-input","geometry",invalid);
     const p = g.getAttribute("position");
     corners = g.index?.count ?? p.count;
@@ -270,7 +271,7 @@ function pipelineKey(plan: Plan, l: Layout) {
 }
 const particleKernel = (kernels: Kernels, plan: Plan, l: Layout, device: GPUDevice) => {
   const key = pipelineKey(plan,l);
-  return kernels.make(key,()=>new Shader(key,shader(plan,l)),device);
+  return kernels.make(key,()=>new Shader(key,particleWGSL(plan,l)),device);
 };
 const columns = (plan:Plan) => plan.translated ? 1 : 2+Number(!!plan.line);
 const tile = 32; // split large copies over the second dispatch dimension
@@ -278,7 +279,7 @@ const tile = 32; // split large copies over the second dispatch dimension
  * plane. Their quads stand in as many layers as this, those that the camera draws later nearer to it. The second half of
  * the layers is behind the first one. */
 export const LAYERS = 32;
-function shader(plan: Plan, l: Layout) {
+export function particleWGSL(plan: Plan, l: Layout) {
   const fn = plan.program.particle!;
   const buffers: string[] = [];
   const reads: string[] = [];
@@ -310,6 +311,8 @@ fn place(i: PIn, p: array<vec4f,8>) -> POut {
 ${fn.code}
   return o;
 }
+${reachWGSL}// One that is no number or not shown goes on a line, where no ray meets it. In one point they would be a box full of
+// triangles (shape-check.ts).
 fn corner(id: u32, p: vec3f) {
   let at = (emitter.start+id)*3u;
   positions[at] = p.x;
@@ -348,7 +351,7 @@ fn axis(v: vec3f) -> u32 {
   let base = k * emitter.corners;
   for (var j=start; j<min(start+${tile}u,emitter.corners); j++) {
     let p = values[j].xyz + q.center;
-    corner(base+j,select(vec3f(0),p,all(abs(p)<vec3f(1e18))));
+    corner(base+j,select(lostCorner(base+j),p,allWithinReach(p)));
   }
   if (start != 0u) { return; }
   let pivot = (emitter.model * vec4f(q.center,1)).xyz;
@@ -363,14 +366,16 @@ fn axis(v: vec3f) -> u32 {
   let gap = max(emitter.gap,1e-6*max(distance(emitter.camera,q.center),length(q.center)));
   c += side * gap * f32(i32((layer+${LAYERS/2}u)%${LAYERS}u)-${LAYERS/2});`}
   c = (emitter.inverse * vec4f(c,1)).xyz;
-  var x = (emitter.inverse * vec4f(q.u,0)).xyz;
-  var y = (emitter.inverse * vec4f(q.v,0)).xyz;
-  // Invalid transforms must never enter the acceleration structure.
-  if (!q.visible || !all(abs(c)+abs(x)+abs(y) < vec3f(1e18))) {
-    c = vec3f(0); x = vec3f(0); y = vec3f(0);
-  }
-  corner(base,c-x-y); corner(base+1u,c+x-y); corner(base+2u,c+x+y);
-  corner(base+3u,c-x-y); corner(base+4u,c+x+y); corner(base+5u,c-x+y);
+  let x = (emitter.inverse * vec4f(q.u,0)).xyz;
+  let y = (emitter.inverse * vec4f(q.v,0)).xyz;
+  let quad = array<vec3f,4>(c-x-y,c+x-y,c+x+y,c-x+y);
+  let shown = q.visible && allWithinReach(c) && allWithinReach(x) && allWithinReach(y);
+  corner(base,select(lostCorner(base),quad[0],shown));
+  corner(base+1u,select(lostCorner(base+1u),quad[1],shown));
+  corner(base+2u,select(lostCorner(base+2u),quad[2],shown));
+  corner(base+3u,select(lostCorner(base+3u),quad[0],shown));
+  corner(base+4u,select(lostCorner(base+4u),quad[2],shown));
+  corner(base+5u,select(lostCorner(base+5u),quad[3],shown));
   let pivot = q.center;
   `}
   let at = emitter.address+k*${columns(plan)+plan.carried.length}u;

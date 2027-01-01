@@ -338,10 +338,12 @@ export class HitTextures {
   // LOD and visibility often add or drop a single texture. Grow the
   // binding layout geometrically, keeping the real table and the exact
   // array boundary unchanged. No extra textures or copies are allocated.
+  // A view with more than a few gets every place at once: the step from 8
+  // to 12 compiled all rays again when a closer model came into view.
   get bindings(): number | "table" {
     if (this.tabled && this.count) return "table";
     if (!this.count || this.packed) return this.direct;
-    return Math.min(this.max, this.directLimit, 2 ** Math.ceil(Math.log2(this.count)));
+    return Math.min(this.max, this.directLimit, this.count > 4 ? Infinity : 2 ** Math.ceil(Math.log2(this.count)));
   }
   get copies() { return this.bank.copied; }
   status(t: THREE.Texture) {

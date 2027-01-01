@@ -294,6 +294,9 @@ pub(crate) fn read_pixels(dev: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::T
     if !rx.try_recv().unwrap_or(false) {
         return Err("readback map failed".into());
     }
+    if crate::gpu::is_lost() {
+        return Err("GPU readback failed: device lost".into());
+    }
     Ok((buf, padded))
 }
 

@@ -4111,6 +4111,7 @@ dependencies = [
  "threert-rt-scene",
  "threert-system",
  "wgpu",
+ "wgpu-hal",
 ]
 
 [[package]]

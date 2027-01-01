@@ -16,7 +16,7 @@ export interface RayPlan {
   readonly grid: RayGrid;
   readonly sampling: RaySampling;
   /** A grid that is finer than the options ask for spreads the rays of a cell over its pixels. This is what one gets. */
-  readonly spread: Readonly<Record<"shadow" | "diffuse" | "reflection", number>>;
+  readonly spread: Readonly<Record<"shadow" | "occlusion" | "diffuse" | "reflection", number>>;
 }
 
 export interface Signal {

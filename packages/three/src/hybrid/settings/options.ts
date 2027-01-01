@@ -160,6 +160,9 @@ export interface HybridOptions {
    * full rate and 32 pixels otherwise, where those in the world send fewer rays too. Sharp glass and water always have
    * a reflection ray for every pixel. */
   shadowRayScale?: 1 | 0.5;
+  /** Defaults to the grid of the shadows, and is never finer than that. At half the size the resolve expands the
+   * occlusion along the surfaces, while the shadows keep a ray for every pixel. */
+  aoRayScale?: 1 | 0.5;
   diffuseRayScale?: 1 | 0.5;
   reflectionRayScale?: 1 | 0.5;
   /** Diffuse samples per receiver. Defaults to zero in the low-level pass.
@@ -170,10 +173,17 @@ export interface HybridOptions {
    * Set false to compare pictures pixel by pixel, because the order in which
    * rays reach the cache varies from run to run. */
   radianceCache?: boolean;
+  /** The share of its usual cells that the radiance cache renews in a frame, those that are new or wait the longest
+   * first. The light on a surface then follows a change two or four times as slowly. Default 1. */
+  radianceRayShare?: 1 | 0.5 | 0.25;
   /** Diffuse light comes from probes on the visible surfaces, on by default when
    * `diffuseSamples` is at least one. Needs the radiance cache. Set false for
    * rays of each receiver. `stats.screenProbesReason` tells why they are in use. */
   screenProbes?: boolean;
+  /** The share of its 64 rays that a probe traces in a frame. The directions take turns, and one without a ray keeps the
+   * light of the last frame and that of the probes beside it. Probes on surfaces that have just come into the picture
+   * trace all of them. Default 1. */
+  probeRayShare?: 1 | 0.5 | 0.25;
   /** Glass, water and smoke take their indirect light from cells in the air, on by default when `diffuseSamples` is at
    * least one. Runs only while the camera sees such a surface. Set false to leave them the environment and the ambient
    * light, as if nothing stood in the way. The cells are 64 pixels wide, or 32 with diffuse rays at full rate. */
@@ -234,7 +244,10 @@ export type RasterReason =
   | "storage-limit"
   | "shadow-layers"
   | "pipeline-compiling"
-  | "pipeline-error";
+  | "pipeline-error"
+  | "gpu-interrupted"
+  | "gpu-unstable"
+  | "gpu-hung-before";
 
 export interface HybridStats {
   /** How the visibility compute pipelines for this draw were obtained. */
@@ -281,6 +294,8 @@ export interface HybridStats {
   cutoutPass: boolean;
   lights: number;
   instances: number;
+  /** Drawn in the light of the rays, and met by none: `threeRTTraced` is false, or they can't trace it. */
+  receiverMeshes?: number;
   skippedMeshes: number;
   /** Copies of instanced meshes that the camera draws and no ray meets: there are more than `maxRayInstances`, and these
    * look smallest. */
@@ -330,6 +345,8 @@ export interface HybridStats {
   preparedVertexBytes: number;
   /** Vertices actually computed this frame. Unchanged inputs reuse the buffer. */
   deformedVertices: number;
+  /** Copies of the deformed meshes that a matrix of zeros puts into one point. They take room and time, and show nothing. */
+  stackedCopies: number;
   deformationUploadBytes: number;
   normalUploadBytes: number;
   materialUploadBytes: number;
@@ -383,11 +400,13 @@ export interface HybridStats {
   reflectionEmitterBytes: number;
   movingInstances: number;
   motionUploadBytes: number;
-  /** Shared dispatch size, followed by the effective sampling extents. */
+  /** The finest dispatch, followed by the effective sampling extents. */
   rayWidth: number;
   rayHeight: number;
   shadowRayWidth: number;
   shadowRayHeight: number;
+  occlusionRayWidth: number;
+  occlusionRayHeight: number;
   diffuseRayWidth: number;
   diffuseRayHeight: number;
   reflectionRayWidth: number;
@@ -430,6 +449,7 @@ export const emptyStats = (): HybridStats => ({
   cutoutPass: false,
   lights: 0,
   instances: 0,
+  receiverMeshes: 0,
   skippedMeshes: 0,
   skippedCopies: 0,
   pendingMeshes: 0,
@@ -498,12 +518,15 @@ export const emptyStats = (): HybridStats => ({
   particleUploadBytes: 0,
   preparedVertexBytes: 0,
   deformedVertices: 0,
+  stackedCopies: 0,
   deformationUploadBytes: 0,
   normalUploadBytes: 0,
   rayWidth: 0,
   rayHeight: 0,
   shadowRayWidth: 0,
   shadowRayHeight: 0,
+  occlusionRayWidth: 0,
+  occlusionRayHeight: 0,
   diffuseRayWidth: 0,
   diffuseRayHeight: 0,
   reflectionRayWidth: 0,
@@ -546,6 +569,10 @@ export function checkHybridOptions(options: RayTracingOptions) {
     throw new RangeError("raySpread must be 1 or 2");
   if (options.reflectionRoughness !== undefined && !(options.reflectionRoughness > 0 && options.reflectionRoughness <= 1))
     throw new RangeError("reflectionRoughness must be above 0 and at most 1");
+  for (const name of ["probeRayShare", "radianceRayShare"] as const) {
+    const share = options[name];
+    if (share !== undefined && ![1, 0.5, 0.25].includes(share)) throw new RangeError(name + " must be 1, 0.5 or 0.25");
+  }
   if (options.reserveTriangles !== undefined && !(Number.isInteger(options.reserveTriangles) && options.reserveTriangles >= 0))
     throw new RangeError("reserveTriangles must be a nonnegative integer");
   for (const name of ["finiteLightSpecular", "reflectionGuide", "specularAA", "reflectionDenoising", "radianceCache", "screenProbes", "lightVolume", "materialBinning", "stillOcclusion", "retainedPrepass", "rayChunks", "nearLights", "leanVaryings", "interleavedAO", "interleavedGI", "tintedShadows", "cutoutPass", "solidReflections", "closedProxies"] as const) {
@@ -561,23 +588,27 @@ export function occlusionSamples(options: HybridOptions) {
 
 const finest = (...strides: (1 | 2 | undefined)[]) => strides.includes(1) ? 1 : strides.includes(2) ? 2 : undefined;
 
-// Shadows and occlusion share a dispatch on the finest grid. The rays for diffuse light and reflections leave together,
-// on the finer of their two. An inactive signal inherits a grid, so that overriding a disabled effect cannot increase the cost.
+// The shadows, the occlusion and the indirect light have a dispatch each, on the grid of their rays. Diffuse light and
+// reflections share theirs, on the finer of their two. An inactive signal inherits a grid, so that overriding a disabled
+// effect cannot increase the cost.
 export function planRayGrid(options: HybridOptions) {
   const stride = (scale = options.rayScale): 1 | 2 => scale === 0.5 ? 2 : 1;
-  const visible = options.shadows !== false || (occlusionSamples(options) >= 1 && (options.aoRadius ?? 1) > 0);
+  const occluded = occlusionSamples(options) >= 1 && (options.aoRadius ?? 1) > 0;
+  const visible = options.shadows !== false || occluded;
   const shadow = visible ? stride(options.shadowRayScale) : undefined;
   const diffuse = (options.diffuseSamples ?? 0) >= 1 ? stride(options.diffuseRayScale) : undefined;
   const reflection = (options.reflectionSamples ?? 0) >= 1 ? stride(options.reflectionRayScale) : undefined;
   const active = [shadow, diffuse, reflection];
   const dispatch = finest(...active) ?? stride(), receivers = finest(diffuse, reflection) ?? dispatch;
+  const occlusion = occluded && options.aoRayScale === 0.5 ? 2 : shadow ?? dispatch;
   return {
     dispatch,
     receivers,
     shadow: shadow ?? dispatch,
+    occlusion,
     diffuse: diffuse ?? receivers,
     reflection: reflection ?? receivers,
-    hasHalf: dispatch === 2 || active.includes(2),
+    hasHalf: occlusion === 2 || dispatch === 2 || active.includes(2),
     mixed: dispatch === 1 && active.includes(2),
   } as const;
 }
@@ -606,7 +637,7 @@ export function planSampling(options: HybridOptions) {
   const adaptive = requested === "adaptive" && accumulate;
   const grid = planRayGrid(options);
   // A provider removes the noise of single pixels, and light that was spread from every fourth one is none.
-  const full = planRayGrid({ ...options, rayScale: 1, shadowRayScale: 1, diffuseRayScale: 1, reflectionRayScale: 1 });
+  const full = planRayGrid({ ...options, rayScale: 1, shadowRayScale: 1, aoRayScale: 1, diffuseRayScale: 1, reflectionRayScale: 1 });
   return {
     rays: {
       own: {
@@ -614,14 +645,14 @@ export function planSampling(options: HybridOptions) {
         grid,
         // Feedback comes from the last frames.
         sampling: adaptive ? "adaptive" : "sobol",
-        spread: { shadow: 1, diffuse: 1, reflection: 1 },
+        spread: { shadow: 1, occlusion: 1, diffuse: 1, reflection: 1 },
       },
       /** For a frame that a joint provider denoises. It can give up at any time, so a view has what both need. */
       provided: {
         denoiser: "provider",
         grid: full,
         sampling: "sobol",
-        spread: { shadow: grid.shadow ** -2, diffuse: grid.diffuse ** -2, reflection: grid.reflection ** -2 },
+        spread: { shadow: grid.shadow ** -2, occlusion: grid.occlusion ** -2, diffuse: grid.diffuse ** -2, reflection: grid.reflection ** -2 },
       },
     },
     reconstruct: reuse || upscale !== "off" || denoiser === "oidn" || joint,

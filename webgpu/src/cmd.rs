@@ -11,6 +11,7 @@
 //! BEGIN_RENDER_PASS nColor { view slice resolve load store r g b a }×nColor hasDS [view dLoad dStore dClear(f32) dRO sLoad sStore sClear sRO]
 //!                   occlusionSet tsSet tsBegin tsEnd                    load: 0 load/1 clear, store: 0 store/1 discard
 //!                                                                       dLoad/sLoad: 0 none/1 load/2 clear, dStore/sStore: 0 none/1 store/2 discard
+//! TILE plan index count x y w h     the compute pass after it is this part of a dispatch, and draws these pixels
 //! BEGIN_COMPUTE_PASS tsSet tsBegin tsEnd
 //! COPY_B2B src srcOff dst dstOff size
 //! COPY_B2T buf off bpr rpi | tex mip x y z aspect | w h d
@@ -34,6 +35,8 @@ use crate::fmt;
 use crate::res::{BufferRes, Slab};
 
 pub const NONE: u32 = u32::MAX;
+/// The words after `TILE`
+const TILE_WORDS: usize = 7;
 /// The words of one color attachment in `BEGIN_RENDER_PASS`.
 const COLOR_WORDS: usize = 9;
 
@@ -47,6 +50,7 @@ pub mod op {
     pub const COPY_T2T: u32 = 7;
     pub const CLEAR_BUFFER: u32 = 8;
     pub const RESOLVE_QUERY_SET: u32 = 9;
+    pub const TILE: u32 = 10;
 
     pub const SET_PIPELINE: u32 = 16;
     pub const SET_BIND_GROUP: u32 = 17;
@@ -224,12 +228,14 @@ pub(crate) fn encode_stream(
 ) -> Result<(), String> {
     let mut enc = enc;
     let mut r = Reader::new(words);
+    let mut tile = None;
     while !r.done() {
         counts.commands += 1;
         match r.u()? {
+            op::TILE => tile = Some(tile_label(r.take(TILE_WORDS)?)),
             op::BEGIN_RENDER_PASS => render_pass(&mut enc, slab, &mut r, hooks, counts,
                 cache.as_mut().map(|(device, cache)| (*device, &mut **cache)))?,
-            op::BEGIN_COMPUTE_PASS => compute_pass(&mut enc, slab, &mut r, counts, hooks)?,
+            op::BEGIN_COMPUTE_PASS => compute_pass(&mut enc, slab, &mut r, counts, hooks, tile.take())?,
             op::COPY_B2B => {
                 let src = slab.buffer(r.u()?)?;
                 let so = r.u()? as u64;
@@ -596,7 +602,19 @@ fn render_pass(
     }
 }
 
-fn compute_pass(enc: &mut wgpu::CommandEncoder, slab: &Slab, r: &mut Reader, counts: &mut Counts, hooks: &mut dyn Hooks) -> Result<(), String> {
+/// The label of a pass that runs a part of a dispatch. The Metal backend keeps its time under this name.
+fn tile_label(w: &[u32]) -> String {
+    format!("tile {} of {}, pixels {},{} {}x{}, plan {}", w[1] + 1, w[2], w[3], w[4], w[5], w[6], w[0])
+}
+
+/// The plan and the index in a label from [`tile_label`]
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
+pub(crate) fn tile_of(label: &str) -> Option<(u32, u32)> {
+    let number: u32 = label.strip_prefix("tile ")?.split(' ').next()?.parse().ok()?;
+    Some((label.rsplit(' ').next()?.parse().ok()?, number.checked_sub(1)?))
+}
+
+fn compute_pass(enc: &mut wgpu::CommandEncoder, slab: &Slab, r: &mut Reader, counts: &mut Counts, hooks: &mut dyn Hooks, label: Option<String>) -> Result<(), String> {
     counts.passes += 1;
     let timestamp_writes = timestamp_set(slab, r)?.map(|(query_set, b, e)| wgpu::ComputePassTimestampWrites {
         query_set,
@@ -606,7 +624,7 @@ fn compute_pass(enc: &mut wgpu::CommandEncoder, slab: &Slab, r: &mut Reader, cou
     let mut profile = if timestamp_writes.is_none() { hooks.profile() } else { None };
     if let Some(p) = profile.as_mut() { p.kind = "compute"; }
     let timestamp_writes = timestamp_writes.or_else(|| profile.as_ref().map(|p| p.compute_timestamps()));
-    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes });
+    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: label.as_deref(), timestamp_writes });
     loop {
         counts.commands += 1;
         match r.u()? {
@@ -620,7 +638,12 @@ fn compute_pass(enc: &mut wgpu::CommandEncoder, slab: &Slab, r: &mut Reader, cou
                 if let (Some(p), Some(label)) = (&mut profile, &pipeline.label) {
                     if p.labels.len() < 8 { p.labels.push(label.chars().take(80).collect()); }
                 }
-                pass.set_pipeline(pipeline.pipeline.get()?);
+                let ready = pipeline.pipeline.get()?;
+                #[cfg(feature = "ray-query")]
+                if pipeline.untried.as_ref().is_some_and(|new| new.swap(false, std::sync::atomic::Ordering::Relaxed)) {
+                    crate::ray::mark::arm();
+                }
+                pass.set_pipeline(ready);
             }
             op::SET_BIND_GROUP => {
                 let index = r.u()?;
@@ -669,6 +692,7 @@ pub fn validate(words: &[u32]) -> Result<Counts, String> {
                 in_pass = Some(false);
                 3
             }
+            (None, op::TILE) => TILE_WORDS,
             (None, op::COPY_B2B) => 5,
             (None, op::COPY_B2T | op::COPY_T2B) => 4 + 6 + 3,
             (None, op::COPY_T2T) => 6 + 6 + 3,
@@ -759,6 +783,7 @@ pub(crate) fn stream_references_canvas(words: &[u32], tex_id: u32, view_ids: &[u
                 in_pass = Some(false);
                 3
             }
+            (None, op::TILE) => TILE_WORDS,
             (None, op::COPY_B2B) => 5,
             (None, op::COPY_B2T) => {
                 let Ok(s) = r.take(4 + 6 + 3) else { return true };
@@ -880,6 +905,21 @@ mod tests {
         pass[8] = u32::MAX;
         assert!(validate(&pass).is_err());
         assert!(validate(&[op::BEGIN_COMPUTE_PASS, 0, NONE, NONE, op::EXECUTE_BUNDLES, 0, op::END_PASS]).is_err());
+    }
+
+    #[test]
+    fn a_tile_comes_back_from_its_label() {
+        let words = [u32::MAX - 1, 9, 64, 160, 88, 160, 88];
+        let label = tile_label(&words);
+        assert_eq!(label, "tile 10 of 64, pixels 160,88 160x88, plan 4294967294");
+        assert_eq!(tile_of(&label), Some((words[0], 9)));
+        assert_eq!(tile_of("shadows"), None);
+        assert_eq!(tile_of("tile 0 of 1, plan 3"), None);
+        let mut stream = vec![op::TILE];
+        stream.extend(words);
+        stream.extend([op::BEGIN_COMPUTE_PASS, 0, NONE, NONE, op::DISPATCH, 1, 1, 1, op::END_PASS]);
+        assert_eq!(validate(&stream).unwrap().passes, 1);
+        assert!(!stream_references_canvas(&stream, 9, &[]));
     }
 
     #[test]

@@ -8,7 +8,7 @@ import { lightSlotsWGSL } from "./shadows/shadow-slots.ts";
 import { shadowHistoryWGSL, shadowsWGSL } from "./shadows/shadows.ts";
 import { reprojectionWGSL } from "./history/temporal.ts";
 import { hitSortWGSL } from "./hits/hit-queue-wgsl.ts";
-import { type EffectShader, type Entry, passLabels, type ViewProgram } from "../shared/program.ts";
+import { coarseOcclusion, onGrid, type EffectShader, type Entry, passLabels, type ViewProgram } from "../shared/program.ts";
 import { filteredHere, type Signal } from "../shared/signals.ts";
 
 /** Every effect of a view has a shader of its own, so that a driver compiles them side by side, and one that changes
@@ -19,10 +19,11 @@ export function viewShaders(view: ViewProgram): EffectShader[] {
   const add = (label: string, code: string, ...entries: Entry[]) => {
     shaders.push({ label, code, passes: Object.fromEntries(entries.map(name => [name, passLabels[name]])) });
   };
-  if (view.lightSlots) add("light slots", lightSlotsWGSL(view), "pickLights");
-  if (view.occlusion) add("occlusion", occlusionWGSL(view), "traceOcclusion");
-  add("shadows", shadowsWGSL(view, view.cutoutPass ? "find" : undefined), "traceShadows");
-  if (view.cutoutPass) add("cutouts", shadowsWGSL(view, "test"), "testCutouts");
+  const direct = onGrid(view, "shadow"), light = onGrid(view, "receivers");
+  if (view.lightSlots) add("light slots", lightSlotsWGSL(direct), "pickLights");
+  if (view.occlusion) add("occlusion", occlusionWGSL(onGrid(view, "occlusion")), "traceOcclusion");
+  add("shadows", shadowsWGSL(direct, view.cutoutPass ? "find" : undefined), "traceShadows");
+  if (view.cutoutPass) add("cutouts", shadowsWGSL(direct, "test"), "testCutouts");
   // Without a filter of ours and with a ray for every pixel, there is only the light of the probes to look up.
   if (grid.hasHalf || filteredHere(view.denoiser) || view.screenProbes) add("resolve", resolveWGSL(view), "resolve");
   if (view.motion) add("reprojection", reprojectionWGSL(view), "reproject");
@@ -34,11 +35,11 @@ export function viewShaders(view: ViewProgram): EffectShader[] {
   else if (signals.gloss) reflections.push("mixReflections");
   if (reflections.length) add("reflection history", reflectionFilterWGSL(view), ...reflections);
   if (signals.gloss) add("gloss history", glossHistoryWGSL(view), "accumulateGloss");
-  shaders.push(...featureShaders(view));
+  shaders.push(...featureShaders(light));
   // Queue the most expensive one last.
   if (view.materialBinning) add("hit queue", hitSortWGSL, "hitOffsets", "groupHits");
   const panes = view.thinReflections;
   const waiting: Entry[] = view.materialBinning ? ["traceHits", "shadeHits", ...(panes ? ["tracePanes"] as const : [])] : [];
-  if (view.paths) add("receiver rays", receiverRaysWGSL(view), ...waiting, ...(panes ? ["lightPanes"] as const : []), "indirectLight");
+  if (view.paths) add("receiver rays", receiverRaysWGSL(light), ...waiting, ...(panes ? ["lightPanes"] as const : []), "indirectLight");
   return shaders;
 }

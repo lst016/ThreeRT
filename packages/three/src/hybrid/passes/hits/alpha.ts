@@ -1,5 +1,26 @@
 import { customBlendWGSL } from "../../scene/blend.ts";
 import { blendModes, decalIn, hasFlags, hitFlags, hitIn, isLayer, layerIn, materialIn, materialOf, openings, particleIn, shadowPrograms, spatialFlags, stochastic } from "../../tables/materials/layout.ts";
+import { counterWGSL, record } from "../../shared/counters.ts";
+import type { ViewProgram } from "../../shared/program.ts";
+
+/** So many surfaces with holes can all the rays of one invocation test together. A ray through a dense wood meets a few
+ * dozen, and an invocation can have dozens of rays. More are in a mesh that has fallen into one place, and would keep the
+ * GPU from everything else. From then on whatever can stop a ray does, without a look at its material: every query still
+ * ends by itself. One that is left before its end stays in the middle of the traversal.
+ * This only keeps the GPU from hanging: leaves turn solid with it, and what is behind smoke gets dark. So no picture that
+ * works is to come near it. It is lower where the system stops what keeps the GPU for too long, and the next frames. */
+export const candidateBudget = (watched: boolean) => watched ? 4096 : 16384;
+const candidateBudgetWGSL = ({ candidates, counters }: RayView) => /* wgsl */ `
+${counters ? counterWGSL : ""}
+var<private> rayCandidates: u32;
+// Counts one more candidate, and says whether it is one too many.
+fn rayBudgetSpent() -> bool {
+  rayCandidates += 1u;${counters?.sampling ? `
+  if (rayCandidates == ${candidates + 1}u) { ${record("budgetsSpent")} }` : ""}
+  return rayCandidates > ${candidates}u;
+}
+`;
+type RayView = Pick<ViewProgram, "candidates" | "counters">;
 
 // What the variables of these shaders have.
 const row = hitIn("row"), layer = layerIn("row"), decal = decalIn("row"), particle = particleIn("row"), props = materialIn("props"), m = openings.fields("m");
@@ -23,6 +44,10 @@ export function traceQuery(query: string, mask: string, distance: string, direct
       let c = rayQueryGetCandidateIntersection(&${query});
       let resolved = resolveHit(c.instance_custom_data, c.geometry_index, c.primitive_index);
       ${skipLayers ? `if (sheets >= layerBudget && ${isLayer("resolved.row")}) { continue; }` : ""}
+      if (rayBudgetSpent()) {
+        if (blocks(resolved.row, c.front_face, ${coverageMask})) { rayQueryConfirmIntersection(&${query}); }
+        continue;
+      }
       if (covered(resolved, c.barycentrics, c.front_face, ${coverageMask}, origin+${direction}*c.t, ${direction}, c.object_to_world, c.world_to_object, ${pixel})) {
         ${passes}
         rayQueryConfirmIntersection(&${query});
@@ -199,13 +224,18 @@ fn candidateColor(hit: ResolvedHit, b: vec2f, front: bool, p: vec3f, d: vec3f,
   ${spatial ? `if (${hasFlags("hit.row", spatialFlags)} && !spatiallyCovered(hit.row,hit.copyOffset+hit.triangle,b,p,d,model,inverse,color.a)) { return vec4f(-1); }` : ""}
   return color;
 }
+// Whether such a surface is anything to a ray of this kind, where it has no hole.
+fn blocks(row: MaterialRow, front: bool, mask: u32) -> bool {
+  if (${decal.depth} < 0.0 || (mask < 4u && ${row.transmission} > 0.0) ||
+      (mask == 16u && ${row.transmission} > 0.0 && ${layer.blend} < ${blendModes.normal}.0)) { return false; }
+  ${layers ? `if (${isLayer("row")} && !acceptsFace(row,front)) { return false; }` : ""}
+  return true;
+}
 fn covered(hit: ResolvedHit, b: vec2f, front: bool, mask: u32, p: vec3f, d: vec3f,
     model: mat4x3f, inverse: mat4x3f, pixel: mat2x3f) -> bool {
   let row = hit.row;
-  if (${decal.depth} < 0.0 || (mask < 4u && ${row.transmission} > 0.0) ||
-      (mask == 16u && ${row.transmission} > 0.0 && ${layer.blend} < ${blendModes.normal}.0)) { return false; }
+  if (!blocks(row,front,mask)) { return false; }
   // A shadow-specific mask has priority over the material mask only on light rays.
-  ${layers ? `if (${isLayer("row")} && !acceptsFace(row,front)) { return false; }` : ""}
   // One dispatch for all programmable coverage. Drivers inline this
   // material switch into each query. Keep the constant mask test so
   // translucent-only programs disappear from opaque shadow and AO paths.
@@ -269,15 +299,22 @@ fn lightVisibility(origin: vec3f, direction: vec3f, distance: f32, casterMask: u
   var query: ray_query;
   ${tint !== "none" ? `
   var through = vec3f(1);
+  // No light is left. The query still runs to its end, which the next surface is.
+  var dark = false;
   rayQueryInitialize(&query, scene, RayDesc(4u${sides && ` | ${sides}`},casterMask,0.0,distance,origin,direction));
   while (rayQueryProceed(&query)) {
     let c = rayQueryGetCandidateIntersection(&query);
     let resolved = resolveHit(c.instance_custom_data, c.geometry_index, c.primitive_index);
     let row = resolved.row;
     let ink = ${hasFlags("row", hitFlags.tintsShadow)};
-    if (${isLayer("row")} || (ink && ${row.transmission} >= 0.0)) {
-      if (${isLayer("row")} &&
-          ((${layer.blend} >= ${blendModes.additive}.0 && ${layer.blend} < ${blendModes.node}.0) || !acceptsFace(row,c.front_face))) { continue; }
+    let sheet = ${isLayer("row")} || (ink && ${row.transmission} >= 0.0);
+    if (${isLayer("row")} &&
+        ((${layer.blend} >= ${blendModes.additive}.0 && ${layer.blend} < ${blendModes.node}.0) || !acceptsFace(row,c.front_face))) { continue; }
+    if (rayBudgetSpent() || dark) {
+      if (sheet || blocks(row,c.front_face,1u)) { rayQueryConfirmIntersection(&query); }
+      continue;
+    }
+    if (sheet) {
       let sampled = candidateColor(resolved,c.barycentrics,c.front_face,
         origin+direction*c.t,direction,c.object_to_world,c.world_to_object,true,mat2x3f());
       if (sampled.a < 0.0) { continue; }
@@ -287,7 +324,7 @@ fn lightVisibility(origin: vec3f, direction: vec3f, distance: f32, casterMask: u
       else if (${layer.blend} >= ${blendModes.subtract}.0) { through *= 1.0-sampled.a*dye; }
       else if (${layer.blend} >= ${blendModes.multiply}.0) { through *= filterColor; }
       else { through *= select((1.0-sampled.a)*filterColor,filterColor,ink); }
-      if (max(max(through.r,through.g),through.b) < 0.001) { return vec3f(0); }
+      if (max(max(through.r,through.g),through.b) < 0.001) { through = vec3f(0); dark = true; }
     } else if (covered(resolved,c.barycentrics,c.front_face,1u,origin+direction*c.t,direction,c.object_to_world,c.world_to_object,mat2x3f())) {
       rayQueryConfirmIntersection(&query);
     }
@@ -297,10 +334,12 @@ fn lightVisibility(origin: vec3f, direction: vec3f, distance: f32, casterMask: u
 `;
 }
 
-/** The scene of the rays, with the text that tests what they meet and the visibility of a light. */
-export const raysWGSL = (hits: string, visibility: string) => /* wgsl */ `
+/** The scene of the rays, with the text that tests what they meet and the visibility of a light, and the counters if the
+ * view has any. */
+export const raysWGSL = (hits: string, visibility: string, view: RayView) => /* wgsl */ `
 enable wgpu_ray_query;
 @group(0) var scene: acceleration_structure;
+${candidateBudgetWGSL(view)}
 ${hits}
 // Mask bits 1/64/128 select shadow cameras, 2 AO and 4 secondary shading.
 ${visibility}

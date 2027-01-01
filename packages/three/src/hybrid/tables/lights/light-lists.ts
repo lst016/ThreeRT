@@ -3,7 +3,7 @@ import type { RenderGraph } from "../../graph/graph.ts";
 import { Rows } from "../../graph/rows.ts";
 import { Light, lightKind } from "../../shared/light.ts";
 import { buildLightGrid, gridBytes, gridStride, placeGrid } from "./light-grid.ts";
-import { LightList, rowSize, SkyLight } from "./light-table.ts";
+import { LightList, maxLights, maxSkies, rowSize, SkyLight } from "./light-table.ts";
 import { castsShadow, isDirectLight, isDistant, LightWriter, type ShadowLayers } from "./lights.ts";
 
 type List = { offset: number; missing: string[]; area?: boolean };
@@ -156,11 +156,13 @@ export class LightLists {
       this.rows.set(this.next++,row);
     }
     row.fill(0);
-    const { head } = this, count = this.next - first;
+    const { head } = this, lit = this.next - first, count = Math.min(lit, maxLights);
+    if (lit > maxLights) missing.push(`more than ${maxLights} lights`);
+    if (first - start > maxSkies) missing.push(`more than ${maxSkies} HemisphereLights`);
     head.ambient.set([r, g, b]);
     head.count = count;
     head.first = first;
-    head.skies = first - start;
+    head.skies = Math.min(first - start, maxSkies);
     head.endless = endless;
     if (eye && count > fewLights) {
       head.width = placeGrid(eye, reach, ranged ? Math.exp(ranges / ranged) : Infinity, head.center);

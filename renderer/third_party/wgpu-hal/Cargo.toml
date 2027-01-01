@@ -80,6 +80,8 @@ dx12 = [
     "windows/Win32_System_Threading",
     "windows/Win32_UI_WindowsAndMessaging",
 ]
+# ThreeRT patch: pretended command buffer failures on Metal, for tests (src/metal/fault_injection.rs)
+fault-injection = []
 fragile-send-sync-non-atomic-wasm = ["wgpu-types/fragile-send-sync-non-atomic-wasm"]
 gles = [
     "dep:arrayvec",
@@ -449,6 +451,7 @@ features = [
     "MTLDevice",
     "MTLDrawable",
     "MTLEvent",
+    "MTLFence",
     "MTLIndirectCommandBuffer",
     "MTLIndirectCommandEncoder",
     "MTLLibrary",
@@ -468,6 +471,7 @@ features = [
     "MTLAccelerationStructureCommandEncoder",
     "MTLResidencySet",
     "MTLLogState",
+    "objc2-core-foundation",
 ]
 optional = true
 default-features = false

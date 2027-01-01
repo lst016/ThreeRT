@@ -30,7 +30,7 @@ export const GPUColorWrite = Object.freeze({ RED: 1, GREEN: 2, BLUE: 4, ALPHA: 8
 
 /** Command stream opcodes (crates/webgpu/src/cmd.rs `op`). */
 const OP = {
-  BEGIN_RENDER_PASS: 1, BEGIN_COMPUTE_PASS: 2, END_PASS: 3, COPY_B2B: 4, COPY_B2T: 5, COPY_T2B: 6, COPY_T2T: 7, CLEAR_BUFFER: 8, RESOLVE_QUERY_SET: 9,
+  BEGIN_RENDER_PASS: 1, BEGIN_COMPUTE_PASS: 2, END_PASS: 3, COPY_B2B: 4, COPY_B2T: 5, COPY_T2B: 6, COPY_T2T: 7, CLEAR_BUFFER: 8, RESOLVE_QUERY_SET: 9, TILE: 10,
   SET_PIPELINE: 16, SET_BIND_GROUP: 17, SET_VERTEX_BUFFER: 18, SET_INDEX_BUFFER: 19, DRAW: 20, DRAW_INDEXED: 21, DRAW_INDIRECT: 22, DRAW_INDEXED_INDIRECT: 23,
   SET_VIEWPORT: 24, SET_SCISSOR: 25, SET_BLEND_CONSTANT: 26, SET_STENCIL_REF: 27, BEGIN_OCCLUSION: 28, END_OCCLUSION: 29, DISPATCH: 30, DISPATCH_INDIRECT: 31,
   RASTER: 32, EXECUTE_BUNDLES: 33,
@@ -87,6 +87,8 @@ const devices = new Set<GPUDevice>();
 function drainErrors() {
   const e = N.takeErrors();
   if (!e) return;
+  const lost = N.deviceLost?.();
+  if (lost != null) for (const d of [...devices]) d._lose(lost);
   for (let i = 0; i < e.length; i += 2) {
     const error = new ERROR_KINDS[e[i]](e[i + 1]);
     for (const d of devices) {
@@ -305,10 +307,36 @@ class GPURayScene extends GPUObjectBase {
 
   build(): number {
     if (wbOps) flushWriteBatch();
+    N.traceRays?.();
     const result = this.updates.build((words, used, sections, batches) =>
       N.buildRayScene(this._id, words, used, sections, sections?.length ?? 0, batches, batches?.length ?? 0));
     N.profileScene?.(false);
     return result;
+  }
+  /** The last `confirm` was handed over: nobody waited. The thread that commits waits for the builds, and leaves out the rays
+   *  of this frame when one failed or a shape in the scene is broken. Then its image is not shown either. */
+  handed = false;
+  /** Asked after `build` and before the scene is traced. With an issue it may not be traced. `looks` lets the queue take over. */
+  confirm(looks?: RayLooks): RayIssue | null {
+    let answer: number;
+    if (looks && this.confirms) {
+      // For each buffer: its id, how many shapes, and their places. The highest bit: too many corners for one point.
+      const words = looks.shapes.flatMap(({ buffer, places, many }) =>
+        [buffer._id, places.length, ...places.map((at, i) => (many[i] ? at | 0x80000000 : at) >>> 0)]);
+      answer = N.confirmRays(looks.scene, looks.number, looks.known, Uint32Array.from(words), words.length);
+    } else answer = N.confirmRays?.() ?? 0;
+    this.handed = answer === 8;
+    if (this.handed) return null;
+    const issue = rayIssue(answer);
+    if (this.confirms && waiting.size) deliver();
+    return issue;
+  }
+  /** Only on Apple systems does `confirm` wait for the GPU. Buffers whose map was asked for before are mapped afterwards. */
+  readonly confirms = !!N.rayTimes;
+  hide(positions: readonly GPUBuffer[]): boolean {
+    if (wbOps) flushWriteBatch();
+    return this.updates.hide(new Set(positions.map(b => b._id)), (words, used, sections) =>
+      N.buildRayScene(this._id, words, used, sections, sections?.length ?? 0, undefined, 0));
   }
 
   destroy() {
@@ -343,8 +371,8 @@ async function compilationResult(request: number | PipelineResult) {
   return id;
 }
 
-function pollTick() {
-  pollTimer = undefined;
+/** Settles what the GPU is done with. */
+function deliver() {
   const ev = N.poll();
   if (ev) {
     for (let i = 0; i < ev.length; i += 2) {
@@ -352,6 +380,11 @@ function pollTick() {
       if (cb) { waiting.delete(ev[i]); try { cb(ev[i + 1]); } catch (e) { console.error(e); } }
     }
   }
+}
+
+function pollTick() {
+  pollTimer = undefined;
+  deliver();
   drainErrors();
   if (waiting.size && pollTimer === undefined) pollTimer = g.setTimeout(pollTick, 1);
 }
@@ -803,6 +836,8 @@ export class GPUCommandEncoder {
     if (!ok) { pass._s = new Stream(64); pass._ended = true; return pass; }
     this._state = "locked";
     const tw = desc?.timestampWrites;
+    // [plan, index, count, x, y, width, height] for a part of a dispatch: its time comes back with `rayTiles`.
+    if (desc?.tile) this._w([OP.TILE, ...desc.tile]);
     const s = this._s; if (s.n + 4 > s.u.length) s.grow(4);
     const u = s.u, n = s.n;
     u[n] = OP.BEGIN_COMPUTE_PASS;
@@ -1345,6 +1380,15 @@ class GPUAdapterInfo {
   constructor(i: any) { this.vendor = i.vendor; this.architecture = i.architecture; this.device = i.device; this.description = i.description; this.isFallbackAdapter = !!i.isFallbackAdapter; }
 }
 
+/** `RayLooks` in packages/three/src/three-compat.ts */
+interface RayLooks {
+  scene: number; number: number; known: number;
+  shapes: readonly { buffer: GPUBuffer; places: readonly number[]; many: readonly boolean[] }[];
+}
+type RayIssue = "gpu-interrupted" | "gpu-unstable" | "gpu-hung-before";
+const rayIssue = (state: number): RayIssue | null =>
+  state ? (["gpu-interrupted", "gpu-unstable", "gpu-hung-before"] as const)[state - 1] : null;
+
 export class GPUDevice extends EventTarget {
   /** Present only when the host enabled hardware ray queries. */
   declare readonly createRayScene?: () => GPURayScene;
@@ -1352,6 +1396,17 @@ export class GPUDevice extends EventTarget {
   declare readonly hitRecords?: { normals: Function; colors: Function; uv: Function };
   /** Where the host has the program's files on a drive: reads and unpacks parts of them into buffers, off this thread. */
   declare readonly streaming?: GPUStreaming;
+  /** Asked before each traced view. With an `issue`, the GPU did not finish earlier rays in time and nothing may be
+   * traced now. Another `generation` than before: every ray scene and all that was traced with it is void. */
+  declare readonly rayStatus?: () => { generation: number; issue: RayIssue | null };
+  /** What happened to the last run, if its rays took it or the computer down. This run then draws without rays, and the
+   * next one tries them again. After two such runs in a row they stay off. */
+  declare readonly rayCrash?: string | null;
+  /** After a {@link rayCrash}: rays may be tried again, from the next frame on. */
+  declare readonly forgetRayCrash?: () => void;
+  /** Only where the system stops a command buffer that takes long: a dispatch with rays has to be cut into passes with a
+   * `tile` in their descriptor. Has the time of each, and in a build for tests a `fixed` grid. */
+  declare readonly rayTiles?: { fixed?: [number, number]; take(): number[] };
   readonly features: GPUSupportedFeatures;
   readonly limits: GPUSupportedLimits;
   readonly adapterInfo: GPUAdapterInfo;
@@ -1366,8 +1421,22 @@ export class GPUDevice extends EventTarget {
     if (N.createRayScene) this.createRayScene = () => new GPURayScene();
     if (N.hitNormals) this.hitRecords = { normals: N.hitNormals, colors: N.hitColors, uv: N.hitUV };
     if (N.streamOpen) this.streaming = new GPUStreaming();
+    if (N.rayStatus) this.rayStatus = () => {
+      const status: number = N.rayStatus(), state = status & 3;
+      return { generation: (status - state) / 4, issue: rayIssue(state) };
+    };
+    if (N.rayCrash) {
+      Object.defineProperty(this, "rayCrash", { get: () => N.rayCrash(), enumerable: true });
+      this.forgetRayCrash = () => N.forgetRayCrash();
+    }
+    if (N.rayTimes) this.rayTiles = { fixed: N.rayTiles, take: () => N.rayTimes() };
     this.lost = new Promise((r) => (this._lost = r));
     devices.add(this);
+    const lost = N.deviceLost?.();
+    if (lost != null) this._lose(lost);
+  }
+  /** @internal */ _lose(message: string) {
+    if (devices.delete(this)) this._lost(new GPUDeviceLostInfo("unknown", message));
   }
   get onuncapturederror() { return this._onerror; }
   set onuncapturederror(f: any) {

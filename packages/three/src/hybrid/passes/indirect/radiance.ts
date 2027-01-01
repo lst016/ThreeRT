@@ -1,6 +1,6 @@
 /// <reference types="@webgpu/types" />
 import { raysWGSL, shadowQuery } from "../hits/alpha.ts";
-import { counterWGSL, record } from "../../shared/counters.ts";
+import { record } from "../../shared/counters.ts";
 import type { Handle, Resources } from "../../graph/graph.ts";
 import type { HybridStats } from "../../settings/options.ts";
 import type { Feature, FeatureSetup, FeatureView } from "../../view/feature.ts";
@@ -81,7 +81,7 @@ export class RadianceCache implements Feature {
       size: radianceBytes,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
     });
-    this.indirect ??= this.device.createBuffer({ size: 12, usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST });
+    this.indirect ??= this.device.createBuffer({ size: 12, usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     const table = graph.import("radiance cache", this.buffer);
     if (this.world !== scene) graph.addClear(table);
     this.world = scene;
@@ -267,7 +267,7 @@ fn countLookup(found: bool) {${counted ? `
 `;
 };
 
-const passesWGSL = (gatherRays: number, gatherCellsNow: number) => /* wgsl */ `
+const passesWGSL = (gatherRays: number, gatherCellsNow: number, turns: number) => /* wgsl */ `
 // The longer a cell waits the more urgent it is. A new one comes first.
 fn bucketOf(waited: f32) -> u32 { return ${buckets - 1}u - min(u32(log2(4.0 * waited)), ${buckets - 1}u); }
 // Many cells meet a single ray and never another one. So a cell only waits for a
@@ -352,9 +352,9 @@ fn chooseCells(@builtin(global_invocation_id) gid: vec3u) {
     atomicStore(&radiance.tags[i], 0u);
     return;
   }
-  if (ages.w != NOT_DUE) { queueCell(i, 0u, ages.w, ${gatherCellsNow}u, ${threads / gatherRays}u); }
+  if (ages.w != NOT_DUE) { queueCell(i, 0u, ages.w, ${gatherCellsNow / turns}u, ${threads / gatherRays}u); }
   let shaded = unpack4xU8(radiance.cells[i].shaded);
-  if (shaded.z != NOT_DUE) { queueCell(i, 1u, shaded.z, ${lampCells}u, ${threads}u); }
+  if (shaded.z != NOT_DUE) { queueCell(i, 1u, shaded.z, ${lampCells / turns}u, ${threads}u); }
 }
 `;
 
@@ -362,11 +362,10 @@ fn chooseCells(@builtin(global_invocation_id) gid: vec3u) {
 const cellRaysWGSL = (view: ViewProgram) => {
   const gatherRays = gatherRaysOf(view);
   return /* wgsl */ `
-${raysWGSL(view.paths!("cells"), shadowQuery(!!view.coverage, view.shadowTint))}
+${raysWGSL(view.paths!("cells"), shadowQuery(!!view.coverage, view.shadowTint), view)}
 ${pixelsWGSL(view)}
-${view.counters ? counterWGSL : ""}
 ${radianceWGSL(view, true)}
-${passesWGSL(gatherRays, gatherCellsOf(view))}
+${passesWGSL(gatherRays, gatherCellsOf(view), view.radianceTurns ?? 1)}
 fn countUpdate() { ${tally(!!view.counters?.sampling, "cacheUpdates")} }
 fn countCell() { ${tally(!!view.counters?.sampling, "cacheCells")} }
 fn packShare(v: vec3f) -> u32 { return pack4x8unorm(vec4f(sqrt(saturate(v)), 0.0)); }

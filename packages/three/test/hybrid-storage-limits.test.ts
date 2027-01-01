@@ -4,6 +4,8 @@ import test, { type TestContext } from "node:test";
 import * as T from "three/webgpu";
 import { attribute, context, instanceIndex, lights, positionLocal, storage, texture, uv, vec3 } from "three/tsl";
 import { createHybridPass, type HybridOptions } from "../src/hybrid.ts";
+import { VisibilityPass } from "../src/hybrid/pass.ts";
+import type { NativeBackend } from "../src/three-compat.ts";
 import { Shader } from "../src/hybrid/graph/shader.ts";
 import { worldBytes } from "../src/hybrid/passes/indirect/world-probes.ts";
 import { rayScene } from "./run-passes.ts";
@@ -21,7 +23,10 @@ function fixture(limit: number, options: HybridOptions = {}, cutout = false,
   let nextSlot = 0;
   const viewport = new T.Vector4(0, 0, 640, 480);
   const calls = { begin: 0, add: 0, destroy: 0 };
+  let scenes = 0;
+  const status: ReturnType<NonNullable<NonNullable<NativeBackend["device"]>["rayStatus"]>> = { generation: 0, issue: null };
   const device = {
+    rayStatus: () => ({ ...status }),
     limits: {
       maxStorageBuffersPerShaderStage: limit,
       maxStorageBufferBindingSize: 128 * 1024 * 1024,
@@ -69,7 +74,7 @@ function fixture(limit: number, options: HybridOptions = {}, cutout = false,
       assert.match(descriptor.label ?? "", /^(ThreeRT reflection depth$|tslv_)/);
       return { getBindGroupLayout: () => ({}) };
     },
-    createRayScene: () => ({
+    createRayScene: () => (scenes++, {
       ...rayScene(device),
       library: "fn clearcoat_ggx( // fn radiance_history( is not a capability",
       radianceLibrary: "// shared cell helpers",
@@ -140,6 +145,7 @@ function fixture(limit: number, options: HybridOptions = {}, cutout = false,
     ...options,
   });
   return {
+    pass,
     modules,
     /** Nothing for an effect that the view does not have. */
     shader: (effect: string) => modules.find(made => made.effect === effect)?.code ?? "",
@@ -150,6 +156,8 @@ function fixture(limit: number, options: HybridOptions = {}, cutout = false,
     pipelines,
     material,
     calls,
+    status,
+    scenes: () => scenes,
     viewport,
     compile: () => pass.compileAsync(scene, camera),
     draw() {
@@ -201,6 +209,60 @@ test("compileAsync includes reflection filtering only for eligible temporal view
     } finally {
       view.dispose();
     }
+  }
+});
+
+test("an interrupted GPU voids the ray scene and all that was traced with it", async t => {
+  installUsageFlags(t);
+  const view = fixture(16);
+  const { calls, status } = view;
+  try {
+    assert.equal(view.draw(), "pipeline-compiling");
+    assert.deepEqual([view.scenes(), calls.begin, calls.destroy], [1, 1, 0]);
+    // The structures go at once, and nothing gathers a scene while the GPU recovers.
+    Object.assign(status, { generation: 1, issue: "gpu-interrupted" });
+    assert.equal(view.draw(), "gpu-interrupted");
+    assert.equal(view.draw(), "gpu-interrupted");
+    assert.deepEqual([view.scenes(), calls.begin, calls.destroy], [1, 1, 1]);
+    status.issue = null;
+    assert.equal(view.draw(), "pipeline-compiling");
+    assert.deepEqual([view.scenes(), calls.begin, calls.destroy], [2, 2, 1]);
+    // A generation that passed between two views voids the scene as well.
+    status.generation = 2;
+    assert.equal(view.draw(), "pipeline-compiling");
+    assert.deepEqual([view.scenes(), calls.destroy], [3, 2]);
+    status.issue = "gpu-unstable";
+    assert.equal(view.draw(), "gpu-unstable");
+    assert.equal(calls.destroy, 3);
+    // Off from the start, because of an earlier run, until the game allows it.
+    status.issue = "gpu-hung-before";
+    assert.equal(view.draw(), "gpu-hung-before");
+    assert.equal(view.scenes(), 3);
+    status.issue = null;
+    assert.equal(view.draw(), "pipeline-compiling");
+    assert.deepEqual([view.scenes(), calls.destroy], [4, 3]);
+  } finally {
+    view.dispose();
+  }
+  assert.equal(calls.destroy, 4);
+});
+
+test("what the page set holds for the ray scene after an interruption", async t => {
+  installUsageFlags(t);
+  const view = fixture(16);
+  const scale = t.mock.method(VisibilityPass.prototype, "setViewScale");
+  const share = t.mock.method(VisibilityPass.prototype, "setRayShare");
+  try {
+    view.pass.setViewScale(0.5);
+    view.pass.setRayShare(0.25);
+    view.draw();
+    Object.assign(view.status, { generation: 1 });
+    view.draw();
+    assert.equal(view.scenes(), 2);
+    assert.deepEqual(scale.mock.calls.map(call => call.arguments[0]), [0.5, 0.5]);
+    assert.deepEqual(share.mock.calls.map(call => call.arguments[0]), [0.25, 0.25]);
+  } finally {
+    view.dispose();
   }
 });
 

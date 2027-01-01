@@ -6,22 +6,23 @@ use objc2::{
 use objc2_foundation::{NSRange, NSString, NSUInteger};
 use objc2_metal::{
     MTLAccelerationStructure, MTLAccelerationStructureCommandEncoder, MTLBlitCommandEncoder,
-    MTLBlitPassDescriptor, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
-    MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePassDescriptor, MTLCounterDontSample,
-    MTLDevice, MTLLoadAction, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
-    MTLResidencySet, MTLResidencySetDescriptor, MTLSamplerState, MTLScissorRect, MTLSize,
-    MTLStoreAction, MTLTexture, MTLVertexAmplificationViewMapping, MTLViewport,
-    MTLVisibilityResultMode,
+    MTLBlitPassDescriptor, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
+    MTLComputeCommandEncoder, MTLComputePassDescriptor, MTLComputePipelineState,
+    MTLCounterDontSample, MTLDevice, MTLLoadAction, MTLPrimitiveType, MTLRenderCommandEncoder,
+    MTLRenderPassDescriptor, MTLRenderPipelineState, MTLRenderStages, MTLResidencySet,
+    MTLResidencySetDescriptor, MTLSamplerState, MTLScissorRect, MTLSize, MTLStoreAction,
+    MTLTexture, MTLVertexAmplificationViewMapping, MTLViewport, MTLVisibilityResultMode,
 };
 
 use super::{
-    adapter::{self, MAX_BUFFERS},
-    conv,
+    adapter::MAX_BUFFERS,
+    conv, gate,
     icb::IcbDrawKind,
+    slots,
     TimestampQuerySupport,
 };
 use crate::CommandEncoder as _;
-use alloc::{borrow::ToOwned as _, string::String, sync::Arc, vec::Vec};
+use alloc::{borrow::ToOwned as _, string::{String, ToString as _}, sync::Arc, vec::Vec};
 use core::{ops::Range, ptr::NonNull};
 use smallvec::SmallVec;
 use wgpu_sync::atomic;
@@ -36,6 +37,8 @@ impl Default for super::CommandState {
             acceleration_structure_builder: None,
             render: None,
             compute: None,
+            tracing_stages: MTLRenderStages::empty(),
+            traces: false,
             render_pipeline: None,
             render_pipeline_icb: None,
             raw_primitive_type: MTLPrimitiveType::Point,
@@ -303,8 +306,13 @@ impl super::CommandEncoder {
     fn enter_acceleration_structure_builder(
         &mut self,
     ) -> Retained<ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>> {
+        self.note.builds = true;
         if self.state.acceleration_structure_builder.is_none() {
             self.leave_blit();
+            if self.continued {
+                self.raw_cmd_buf = None;
+                self.continued = false;
+            }
             debug_assert!(
                 self.state.render.is_none()
                     && self.state.compute.is_none()
@@ -315,14 +323,74 @@ impl super::CommandEncoder {
                 self.state.acceleration_structure_builder =
                     cmd_buf.accelerationStructureCommandEncoder().to_owned();
             });
+            if let (Some(encoder), Some(fence)) = (
+                &self.state.acceleration_structure_builder,
+                &self.acceleration_structure_fence,
+            ) {
+                encoder.waitForFence(fence);
+            }
         }
         self.state.acceleration_structure_builder.clone().unwrap()
     }
 
     pub(super) fn leave_acceleration_structure_builder(&mut self) {
         if let Some(encoder) = self.state.acceleration_structure_builder.take() {
+            if let Some(fence) = &self.acceleration_structure_fence {
+                encoder.updateFence(fence);
+            }
             encoder.endEncoding();
         }
+    }
+
+    /// Makes the open pass wait for the acceleration structures it is about to
+    /// trace. See [`super::QueueShared::acceleration_structure_fence`].
+    fn wait_for_acceleration_structures(&mut self, encoder: &Encoder<'_>) {
+        self.note.traces = true;
+        let Some(fence) = &self.acceleration_structure_fence else {
+            return;
+        };
+        let (render, stage) = match *encoder {
+            Encoder::Compute(compute) => {
+                if !core::mem::replace(&mut self.state.traces, true) {
+                    compute.waitForFence(fence);
+                }
+                return;
+            }
+            Encoder::Vertex(render) => (render, MTLRenderStages::Vertex),
+            Encoder::Fragment(render) => (render, MTLRenderStages::Fragment),
+            Encoder::Task(render) => (render, MTLRenderStages::Object),
+            Encoder::Mesh(render) => (render, MTLRenderStages::Mesh),
+        };
+        if !self.state.tracing_stages.contains(stage) {
+            render.waitForFence_beforeStages(fence, stage);
+            self.state.tracing_stages |= stage;
+        }
+    }
+
+    fn end_render_encoder(&mut self) {
+        let Some(encoder) = self.state.render.take() else {
+            return;
+        };
+        let stages = core::mem::replace(&mut self.state.tracing_stages, MTLRenderStages::empty());
+        if let Some(fence) = &self.acceleration_structure_fence {
+            if !stages.is_empty() {
+                encoder.updateFence_afterStages(fence, stages);
+            }
+        }
+        encoder.endEncoding();
+    }
+
+    fn end_compute_encoder(&mut self) {
+        let Some(encoder) = self.state.compute.take() else {
+            return;
+        };
+        let traces = core::mem::take(&mut self.state.traces);
+        if let Some(fence) = &self.acceleration_structure_fence {
+            if traces {
+                encoder.updateFence(fence);
+            }
+        }
+        encoder.endEncoding();
     }
 
     fn active_encoder(&mut self) -> Option<&ProtocolObject<dyn MTLCommandEncoder>> {
@@ -420,6 +488,7 @@ impl super::CommandEncoder {
                 super::BufferLikeResource::AccelerationStructure(ptr) => {
                     let buffer = Some(unsafe { ptr.as_ref() });
                     let index = (resource_indices.buffers + index) as usize;
+                    self.wait_for_acceleration_structures(&encoder);
                     encoder.set_acceleration_structure(buffer, index);
                 }
             }
@@ -519,41 +588,54 @@ impl crate::CommandEncoder for super::CommandEncoder {
     type A = super::Api;
 
     unsafe fn begin_encoding(&mut self, label: crate::Label) -> Result<(), crate::DeviceError> {
-        // Guard against exhausting Metal's command buffer budget. Use the hard
-        // limit (`MAX_COMMAND_BUFFERS`) so we fail before Metal can hang inside
-        // `new_command_buffer`.
-        let previous = self
-            .queue_shared
-            .command_buffer_created_not_submitted
-            .fetch_add(1, atomic::Ordering::AcqRel);
-        if previous >= adapter::MAX_COMMAND_BUFFERS {
-            let current = previous + 1;
-            log::warn!(
-                "metal: refusing to create new command buffer; {current} outstanding command \
-                 buffers exceeds the limit of {}. Treating this as device lost. \
-                 Ensure command encoders are submitted or dropped rather than kept alive \
-                 to avoid exhausting Metal's command buffer budget.",
-                adapter::MAX_COMMAND_BUFFERS
-            );
+        if self.queue_shared.health.is_lost() {
             return Err(crate::DeviceError::Lost);
         }
+
+        // Guard against exhausting Metal's command buffer budget. Use the hard
+        // limit (`MAX_COMMAND_BUFFERS`) so we fail before Metal can hang inside
+        // `new_command_buffer`. Those that wait for the thread of the queue are
+        // waited for well before that.
+        let health = &self.queue_shared.health;
+        let slot = self
+            .queue_shared
+            .command_buffer_created_not_submitted
+            .take(slots::limits(), || health.is_lost())
+            .map_err(|refused| {
+                if refused == slots::Refused::Full {
+                    health.say_lost(
+                        "too many command encoders are neither submitted nor dropped, and Metal makes no more \
+                         command buffers",
+                    );
+                }
+                crate::DeviceError::Lost
+            })?;
+
+        (self.acceleration_structure_fence, self.note.since) = self
+            .queue_shared
+            .acceleration_structure_fence
+            .lock()
+            .current(&self.queue_shared.raw, self.health.failures());
 
         // Queries should either be closed out, or cleared in `discard_encoding`.
         // This assertion is here mainly to facilitate comparison with the other
         // backends, which clear in `begin_encoding` rather than `discard_encoding`.
         debug_assert!(self.state.pending_timer_queries.is_empty());
 
-        // The command buffer itself is made with the first command (`command_buffer`). The budget above counts it from here.
+        // The command buffer itself is made with the first command (`command_buffer`). The slot above counts it from here.
         self.recording = true;
         self.label = label.map(String::from);
+        self.slot = Some(Arc::new(slot));
 
         Ok(())
     }
 
     unsafe fn continue_encoding(&mut self, last: &super::CommandBuffer) {
         debug_assert!(self.recording && self.raw_cmd_buf.is_none());
-        self.raw_cmd_buf = last.raw.clone();
-        self.continued = self.raw_cmd_buf.is_some();
+        if !last.note.is_heavy() {
+            self.raw_cmd_buf = last.raw.clone();
+            self.continued = self.raw_cmd_buf.is_some();
+        }
     }
 
     unsafe fn discard_encoding(&mut self) {
@@ -561,25 +643,18 @@ impl crate::CommandEncoder for super::CommandEncoder {
         self.leave_acceleration_structure_builder();
         // when discarding, we don't have a guarantee that
         // everything is in a good state, so check carefully
-        if let Some(encoder) = self.state.render.take() {
-            encoder.endEncoding();
-        }
-        if let Some(encoder) = self.state.compute.take() {
-            encoder.endEncoding();
-        }
+        self.end_render_encoder();
+        self.end_compute_encoder();
         self.state.pending_timer_queries.clear();
         self.deferred_multi_draws.clear();
         self.deferred_multi_draw_resources.clear();
-        let had_command_buffer = core::mem::take(&mut self.recording);
+        self.recording = false;
         self.continued = false;
+        self.note = gate::Note::default();
         // Clear the Option first so the underlying `metal::CommandBuffer` is
-        // dropped before we update the counter.
+        // dropped before we release the slot.
         self.raw_cmd_buf = None;
-        if had_command_buffer {
-            self.queue_shared
-                .command_buffer_created_not_submitted
-                .fetch_sub(1, atomic::Ordering::AcqRel);
-        }
+        self.slot = None;
     }
 
     unsafe fn end_encoding(&mut self) -> Result<super::CommandBuffer, crate::DeviceError> {
@@ -598,17 +673,18 @@ impl crate::CommandEncoder for super::CommandEncoder {
         self.recording = false;
         let raw = self.raw_cmd_buf.take();
         let continued = core::mem::take(&mut self.continued);
-        if raw.is_none() || continued {
-            // Nothing was recorded, so nothing will be submitted, or the encoding before this one counts the buffer.
-            self.queue_shared
-                .command_buffer_created_not_submitted
-                .fetch_sub(1, atomic::Ordering::AcqRel);
-        }
+        let slot = if raw.is_some() && !continued {
+            self.slot.take()
+        } else {
+            self.slot = None;
+            None
+        };
         Ok(super::CommandBuffer {
             raw,
             continued,
-            queue_shared: Arc::clone(&self.queue_shared),
+            slot,
             _icb_resources: core::mem::take(&mut self.deferred_multi_draw_resources),
+            note: core::mem::take(&mut self.note),
         })
     }
 
@@ -1155,7 +1231,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
     }
 
     unsafe fn end_render_pass(&mut self) {
-        self.state.render.take().unwrap().endEncoding();
+        debug_assert!(self.state.render.is_some());
+        self.end_render_encoder();
     }
 
     unsafe fn set_bind_group(
@@ -1351,6 +1428,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
     }
 
     unsafe fn set_render_pipeline(&mut self, pipeline: &super::RenderPipeline) {
+        self.note
+            .runs(|| pipeline.raw.label().map(|label| label.to_string()));
         self.state.raw_primitive_type = pipeline.raw_primitive_type;
         self.state.render_pipeline = Some(pipeline.raw.clone());
         self.state.render_pipeline_icb = pipeline.icb_raw.clone();
@@ -1793,6 +1872,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
     unsafe fn begin_compute_pass(&mut self, desc: &crate::ComputePassDescriptor<super::QuerySet>) {
         self.begin_pass();
+        if self.continued {
+            self.raw_cmd_buf = None;
+            self.continued = false;
+        }
+        self.note.pass = desc.label.map(|label| label.to_string());
 
         debug_assert!(self.state.blit.is_none());
         debug_assert!(self.state.compute.is_none());
@@ -1865,10 +1949,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
         });
     }
     unsafe fn end_compute_pass(&mut self) {
-        self.state.compute.take().unwrap().endEncoding();
+        debug_assert!(self.state.compute.is_some());
+        self.end_compute_encoder();
     }
 
     unsafe fn set_compute_pipeline(&mut self, pipeline: &super::ComputePipeline) {
+        self.note
+            .runs(|| pipeline.raw.label().map(|label| label.to_string()));
         let previous_sizes =
             core::mem::take(&mut self.state.stage_infos.cs.work_group_memory_sizes);
         self.state.stage_infos.cs.assign_from(&pipeline.cs_info);
@@ -1994,6 +2081,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
         &mut self,
         _barriers: crate::AccelerationStructureBarrier,
     ) {
+        // A fence orders encoders, not the commands within one, and nothing
+        // promises that builds of one encoder run one after the other. The
+        // next build goes into an encoder of its own.
+        self.leave_acceleration_structure_builder();
     }
 
     unsafe fn read_acceleration_structure_compact_size(
@@ -2085,29 +2176,5 @@ impl Drop for super::CommandEncoder {
             self.discard_encoding();
         }
         self.counters.command_encoders.sub(1);
-    }
-}
-
-impl Drop for super::CommandBuffer {
-    fn drop(&mut self) {
-        // `command_buffer_created_not_submitted` is usually decremented when the command
-        // buffer is submitted. But if we're dropping a command buffer that was never
-        // submitted, we need to decrement the count here.
-        let Some(ref raw) = self.raw else {
-            return;
-        };
-        if self.continued {
-            return;
-        }
-        let status = raw.status();
-        if status == MTLCommandBufferStatus::NotEnqueued
-            || status == MTLCommandBufferStatus::Enqueued
-        {
-            let previous = self
-                .queue_shared
-                .command_buffer_created_not_submitted
-                .fetch_sub(1, atomic::Ordering::AcqRel);
-            debug_assert!(previous > 0);
-        }
     }
 }

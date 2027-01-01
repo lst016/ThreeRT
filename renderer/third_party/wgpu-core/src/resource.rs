@@ -3952,8 +3952,8 @@ pub(crate) struct TlasSlots {
     pub upload: Option<u64>,
     /// Monotone across changes in length or which slots are occupied.
     pub layout_revision: u64,
-    /// Each slot's BLAS and intersection index (None: an empty slot, written as `null`'s copy with mask 0, at a point:
-    /// `null_at`).
+    /// Each slot's BLAS and intersection index (None: an empty slot, written as `null`'s copy with mask 0, at a point
+    /// beside `null_at`).
     pub(crate) blas: Vec<Option<(Arc<Blas>, u32)>>,
     /// One past the last slot with an instance: a build takes the slots before it.
     pub(crate) end: usize,
@@ -3965,7 +3965,7 @@ pub(crate) struct TlasSlots {
     /// What the empty slots name: the first BLAS the TLAS was given, held for as long as the TLAS (an empty slot written
     /// with another must not outlive it).
     pub(crate) null: Option<Arc<Blas>>,
-    /// Where the empty slots stand: where the instance that gave `null` stood.
+    /// Beside what the empty slots stand: where the instance that gave `null` stood.
     pub(crate) null_at: [f32; 3],
 }
 

@@ -170,14 +170,26 @@ fn packaged(script: &str, field: &str) -> Option<String> {
 /// A packaged game keeps what it saves where this system has its applications' data, by the `id` its publisher gave it
 /// (app.json, from its threert.json): the same through every version. A build without one keeps it in its own folder.
 pub fn install_saves(c: Ctx, sys: Value, script: &str) {
-    let beside = |name: &str| std::path::Path::new(script).with_file_name(name);
-    let id = packaged(script, "id");
-    let file = match (&id, application_data()) {
-        (Some(id), Some(data)) => data.join(id).join("local-storage.json"),
-        (Some(_), None) => return eprintln!("[hybrid] this account has no folder for application data: nothing is saved"),
-        (None, _) => beside("_saves").join("local-storage.json"),
-    };
-    saves::install(c, sys, file);
+    match own_folder(script) {
+        Some(folder) => saves::install(c, sys, folder.join("local-storage.json")),
+        None => eprintln!("[hybrid] this account has no folder for application data: nothing is saved"),
+    }
+}
+
+/// Where this program keeps its files
+fn own_folder(script: &str) -> Option<std::path::PathBuf> {
+    match packaged(script, "id") {
+        Some(id) => Some(application_data()?.join(id)),
+        None => Some(std::path::Path::new(script).with_file_name("_saves")),
+    }
+}
+
+/// If the last run was taken down by its rays, this one begins without (webgpu/src/ray/mark.rs).
+pub fn mark_rays(script: &str, code: &Code) {
+    let program = std::env::current_exe().and_then(std::fs::read).unwrap_or_default();
+    if let Some(folder) = own_folder(script) {
+        webgpu::ray::mark::keep(&folder, &[&program, code.runtime.as_bytes(), code.script.as_bytes()]);
+    }
 }
 
 fn application_data() -> Option<std::path::PathBuf> {
@@ -881,7 +893,8 @@ impl Preview<'_> {
                     webgpu::wait_present();
                     true
                 };
-                let result = if ready {
+                // (A lost device has no images. The next turn ends the program.)
+                let result = if ready && !webgpu::gpu::is_lost() {
                     surface.get_current_texture()
                 } else {
                     wgpu::CurrentSurfaceTexture::Timeout
@@ -955,14 +968,13 @@ impl Preview<'_> {
             }
         };
         let encoded = if suboptimal {
-            let result = webgpu::end_window_frame();
+            win.pre_present_notify();
+            let result = webgpu::end_and_show_window_frame(frame);
             webgpu::clear_window_target();
             let encoded = tick();
             if !result.drew {
                 return Err("no window draw".into());
             }
-            win.pre_present_notify();
-            webgpu::queue().present(frame);
             configure_surface(surface, config);
             encoded
         } else {
@@ -1266,6 +1278,11 @@ impl Preview<'_> {
         rt::drain();
         jsc::chores(self.ctx);
         webgpu::poll();
+        if super::lost() {
+            EXIT.with(|e| e.set(Some(super::LOST)));
+            el.exit();
+            return;
+        }
         if webgpu::idle_until_callback(Duration::ZERO) {
             call_rt(self.ctx, "gpu", rt::page_now());
         }
@@ -1555,6 +1572,8 @@ impl ApplicationHandler for Program<'_> {
         if let Some(preview) = &mut self.preview {
             preview.exiting();
         }
+        // (On macOS the program can end right after this.)
+        webgpu::ray::leave();
     }
 }
 

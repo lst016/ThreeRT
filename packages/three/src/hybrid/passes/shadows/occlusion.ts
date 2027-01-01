@@ -1,6 +1,5 @@
 /// <reference types="@webgpu/types" />
 import { raysWGSL, traceQuery } from "../hits/alpha.ts";
-import { counterWGSL } from "../../shared/counters.ts";
 import { skyMapWGSL } from "../../tables/lights/environment.ts";
 import { historyWGSL } from "../history/history-filter.ts";
 import { cellTraces, cellWGSL, pixelsWGSL } from "../../shared/pixels.ts";
@@ -137,15 +136,14 @@ fn stillLampsOpen(origin: vec3f, normal: vec3f, cell: vec2u, known: bool) -> f32
 }
 `;
 
-/** Ambient occlusion with rays in every shadow cell. The shadow pass takes the result along, so that both are filtered
- * together. */
+/** Ambient occlusion with rays in every cell of its grid. The shadow pass takes the result along where both have the same
+ * cells, so that they are filtered together. A coarser one goes to the resolve. */
 export function occlusionWGSL(view: ViewProgram) {
-  const { coverage, counters, origins, sampling, grid, stillOcclusion: still } = view;
+  const { coverage, counters, origins, sampling, stillOcclusion: still } = view;
   const counted = !!counters?.sampling;
   return /* wgsl */ `
-${raysWGSL(coverage, "")}
+${raysWGSL(coverage, "", view)}
 ${pixelsWGSL(view)}
-${counters ? counterWGSL : ""}
 ${still ? "" : rayOriginWGSL(origins, view.proxyTolerance)}
 ${still ? stillWGSL : `${reachWGSL(view)}
 ${ambientWGSL(ambientQuery(!!coverage, startsLate(view) ? "min(rayStart, radius)" : undefined))}`}
@@ -155,7 +153,6 @@ ${ambientWGSL(ambientQuery(!!coverage, startsLate(view) ? "min(rayStart, radius)
 fn traceOcclusion(@builtin(global_invocation_id) thread: vec3u) {
   let size = textureDimensions(depth);
   ${cellWGSL("occlusionOut", view)}
-  if (!${cellTraces(view, grid.shadow)}) { return; }
   let z = textureLoad(depth, pixel, 0);
   let material = receiver(pixel);
   var open = ${still ? "vec2f(1)" : "1.0"};
@@ -167,8 +164,7 @@ fn traceOcclusion(@builtin(global_invocation_id) thread: vec3u) {
     let count = ${rayBudget(sampling, "occlusion", "params.occlusionSamples")};
     ${tally(counted, "aoRays", "count")}
     ${tally(counted, "aoLimit", "params.occlusionSamples")}
-    let cell = id.xy / u32(shadowStride / stride);
-    open = ${still ? "vec2f(stillSky(origin, normal, cell, count), stillLampsOpen(origin, normal, cell, receiverKnown(pixel)))" : "ambient(origin, normal, cell, count, occlusionReach(world, size))"};
+    open = ${still ? "vec2f(stillSky(origin, normal, id.xy, count), stillLampsOpen(origin, normal, id.xy, receiverKnown(pixel)))" : "ambient(origin, normal, id.xy, count, occlusionReach(world, size))"};
   }
   textureStore(occlusionOut, id.xy, ${still ? "vec4f(open, 0, 0)" : "vec4f(open)"});
 }
@@ -225,7 +221,7 @@ export function sparseOcclusionWGSL(view: ViewProgram) {
   const ambient = view.cutoutPass ? `rayQueryInitialize(&query, scene, RayDesc(0x80u | DRAWN_SIDES, 2u, 0.0, radius, origin, d));
     rayQueryProceed(&query);` : ambientQuery(!!view.coverage);
   return /* wgsl */ `
-${raysWGSL(light || view.cutoutPass ? "" : view.coverage, "")}
+${raysWGSL(light || view.cutoutPass ? "" : view.coverage, "", view)}
 ${pixelsWGSL(view)}
 ${sparseGridWGSL}
 @group(0) var occlusionOut: texture_storage_2d<rgba32float, write>;

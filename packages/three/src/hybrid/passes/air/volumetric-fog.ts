@@ -261,7 +261,7 @@ fn sumFog(@builtin(global_invocation_id) id: vec3u) {
 `;
 
 const fogRaysWGSL = (view: ViewProgram) => /* wgsl */ `
-${raysWGSL(view.coverage, shadowQuery(!!view.coverage, view.shadowTint))}
+${raysWGSL(view.coverage, shadowQuery(!!view.coverage, view.shadowTint), view)}
 ${pixelsWGSL(view)}
 ${lightListsWGSL}
 ${lightWalkWGSL}

@@ -31,6 +31,8 @@ export function reportSizes(stats: HybridStats, width: number, height: number, g
   stats.rayHeight = Math.ceil(height / grid.dispatch);
   stats.shadowRayWidth = Math.ceil(width / grid.shadow);
   stats.shadowRayHeight = Math.ceil(height / grid.shadow);
+  stats.occlusionRayWidth = Math.ceil(width / grid.occlusion);
+  stats.occlusionRayHeight = Math.ceil(height / grid.occlusion);
   stats.diffuseRayWidth = Math.ceil(width / grid.diffuse);
   stats.diffuseRayHeight = Math.ceil(height / grid.diffuse);
   stats.reflectionRayWidth = Math.ceil(width / grid.reflection);

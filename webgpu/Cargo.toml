@@ -32,6 +32,8 @@ ray-query = ["dep:threert-rt-scene", "dep:threert-reconstruction"]
 fsr = ["ray-query", "threert-reconstruction/fsr"]
 dlss = ["ray-query", "threert-reconstruction/dlss"]
 oidn = ["ray-query", "threert-reconstruction/oidn"]
+# Pretend GPU failures on Metal, to test what follows one (wgpu-hal src/metal/fault_injection.rs). Never in a release.
+gpu-fault-test = ["dep:wgpu-hal", "wgpu-hal/fault-injection"]
 # Experimental V8 JS engine backend (Windows / Linux A/B validation; macOS/iOS keep JSC).
 v8 = ["jsc/v8"]
 # The page is compiled ahead of time (tools/tsn/build.ts).
@@ -52,8 +54,9 @@ pollster = "0.4"
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 # Keep a retained Metal texture until the work-done callback (src/reclaim.rs), and what the GPU has left (src/memory.rs).
 objc2 = "0.6"
-objc2-metal = { version = "0.3", default-features = false, features = ["MTLTexture", "MTLResource", "MTLDevice"] }
-
+objc2-metal = { version = "0.3", default-features = false, features = ["MTLBuffer", "MTLTexture", "MTLResource", "MTLDevice"] }
+# Only to pass the feature gpu-fault-test on; wgpu selects all others.
+wgpu-hal = { version = "31", optional = true, default-features = false }
 [target.'cfg(not(any(target_os = "macos", target_os = "ios")))'.dependencies]
 ash = { version = "0.38", default-features = false }
 

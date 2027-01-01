@@ -625,6 +625,8 @@ pub(crate) struct PipelineInputs {
     layout: Option<wgpu::PipelineLayout>,
     module: wgpu::ShaderModule,
     fragment: Option<wgpu::ShaderModule>,
+    /// `module` traces rays.
+    pub(crate) rays: bool,
 }
 
 impl PipelineInputs {
@@ -632,6 +634,7 @@ impl PipelineInputs {
         Ok(Self {
             layout: layout.map(|id| slab.pipeline_layout(id).cloned()).transpose()?,
             module: slab.shader(module)?.module.clone(),
+            rays: slab.shader(module)?.rays,
             fragment: fragment.map(|id| slab.shader(id).map(|s| s.module.clone())).transpose()?,
         })
     }

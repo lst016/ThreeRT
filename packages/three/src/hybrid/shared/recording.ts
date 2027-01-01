@@ -62,6 +62,8 @@ export class ViewRecording {
 
   /** One invocation for each texel, in groups of 8x8. */
   dispatch(kernel: Kernel, resources: Resources, width: number, height: number) {
-    this.graph.addDispatch(kernel, resources, Math.ceil(width / 8), Math.ceil(height / 8));
+    const { pass } = this.graph.addDispatch(kernel, resources, Math.ceil(width / 8), Math.ceil(height / 8));
+    pass.width = width;
+    pass.height = height;
   }
 }

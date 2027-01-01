@@ -16,6 +16,8 @@ const headerWords = 4;
 const columns = 4, rows = 2;
 const tileCount = columns * rows;
 const scoreWords = 5; // mass, three first moments, squared distance
+/** How often a thread tries to add its vote. */
+const mostTries = 32;
 const historyWords = tileCount * scoreWords;
 // Each shortlisted light is a vec4f and one scalar, rounded to 16 bytes.
 const pickWords = tileCount * emitterCapacity * 8;
@@ -241,7 +243,8 @@ fn rankEmitters(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_i
   // repeated fixture spans a multiple of the workgroup size. Keep enough
   // sorted keys to supply the whole shortlist.
   var held: array<u32, ${emitterCapacity}>;
-  for (var i = lane; i < sources.count; i += 256u) {
+  let regions = min(sources.count, ${maxRegions}u);
+  for (var i = lane; i < regions; i += 256u) {
     let offset = emitterScore(i, tile.x);
     let score = emitterWord(offset);
     if (score > 0u) {
@@ -356,8 +359,9 @@ fn learnEmitter(origin: vec3f, light: vec3f, weight: f32, roughness: f32) {
     // Reserve 24 bits of mass and 8 bits per normalized component.
     // A successful reservation bounds all four integer sums, independent
     // of the order in which the contributing threads run.
+    // One of very many threads at the same light may give up: its vote is lost, and others count.
     var current = emitterWord(offset);
-    while (current + vote < (1u << 24u)) {
+    for (var tries = 0u; tries < ${mostTries}u && current + vote < (1u << 24u); tries++) {
       let result = atomicCompareExchangeWeak(&sources.rows[offset], current, current + vote);
       if (result.exchanged) {
         let contribution = moments * vote;

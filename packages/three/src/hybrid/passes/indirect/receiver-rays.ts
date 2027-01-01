@@ -1,5 +1,4 @@
 import { raysWGSL, shadowQuery } from "../hits/alpha.ts";
-import { counterWGSL } from "../../shared/counters.ts";
 import { emitterFeedbackWGSL } from "../reflections/emitter-feedback.ts";
 import { emitterSampling } from "../reflections/emitter-sampling.ts";
 import { hitQueueWGSL } from "../hits/hit-queue-wgsl.ts";
@@ -191,7 +190,7 @@ fn ${name}(@builtin(global_invocation_id) ${queued ? "local" : "thread"}: vec3u)
     let mostMirrors = reflectionLimit(allowed, lobe.w);
     let samples = ${rayBudget(view.sampling, "diffuse", "mostDiffuse")};
     let mirrors = ${rayBudget(view.sampling, "reflection", "mostMirrors")};
-    ${tallyReceiver(counted && grid.shadow !== grid.dispatch, adaptive)}
+    ${tallyReceiver(counted && grid.shadow > grid.receivers, adaptive)}
     ${tally(counted, "diffuseRays", "samples")}
     ${tally(counted, "diffuseLimit", "mostDiffuse")}
     ${adaptive ? tally(counted, "reflectionBypasses", "u32(allowed > 0u && mirrors == 0u)") : ""}
@@ -227,10 +226,9 @@ fn ${queues ? "tracePanes" : "lightPanes"}(@builtin(global_invocation_id) thread
 }
 `;
   return /* wgsl */ `
-${raysWGSL(view.paths!("receivers", queued, view.solidReflections), shadowQuery(candidates, view.solidReflections ? "none" : view.shadowTint))}
+${raysWGSL(view.paths!("receivers", queued, view.solidReflections), shadowQuery(candidates, view.solidReflections ? "none" : view.shadowTint), view)}
 ${pixelsWGSL(view)}
-${leaves ? rayOriginWGSL(view.origins, view.proxyTolerance) : ""}
-${view.counters ? counterWGSL : ""}
+${leaves ? rayOriginWGSL(true, view.proxyTolerance) : ""}
 ${radianceCache ? radianceWGSL(view) : ""}
 ${probes ? probeLookupWGSL(view) : ""}
 ${thin ? thinDeclarations : ""}

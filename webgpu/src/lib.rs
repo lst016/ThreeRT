@@ -83,6 +83,8 @@ mod replay;
 pub mod res;
 mod shader;
 pub mod stream;
+#[cfg(target_os = "macos")]
+mod stuck;
 pub mod timing;
 mod uploads;
 pub mod world;
@@ -721,7 +723,9 @@ pub(crate) fn submit_mode() -> SubmitMode {
             // Keep unmeasured backends opt-in. Tuned and timestamped pages
             // retain their inline paths regardless of the default.
             // On an iPhone 17 Pro it takes a sixth of a page's instructions off its thread.
-            Err(_) if cfg!(any(target_os = "windows", target_os = "ios")) => SubmitMode::Threaded,
+            // On a Mac a command buffer that builds or traces has to end before the next one is submitted. Whoever submits
+            // them waits for the GPU, and that is not to be the page.
+            Err(_) if cfg!(any(target_os = "windows", target_os = "ios", target_os = "macos")) => SubmitMode::Threaded,
             _ => SubmitMode::Batch,
         }
     })
@@ -830,6 +834,38 @@ pub struct WindowFrame {
 /// End of the page's frame: flush pending writes, copy the window canvas into the target if it
 /// rendered into an intermediate, and release this frame's textures. Then composite and present.
 pub fn end_window_frame() -> WindowFrame {
+    let out = finish_window_frame();
+    if out.drew && let Some(g) = gpu::get() {
+        gpu::expect_frame(&g.queue);
+        gpu::frame_over(&g.queue);
+    }
+    out
+}
+
+/// [`end_window_frame`], and `frame` goes to the screen when the page drew into it.
+pub fn end_and_show_window_frame(frame: wgpu::SurfaceTexture) -> WindowFrame {
+    let out = finish_window_frame();
+    if out.drew && let Some(g) = gpu::get() {
+        gpu::expect_frame(&g.queue);
+        if !gpu::is_lost() {
+            g.queue.present(frame);
+        }
+        gpu::frame_over(&g.queue);
+        gpu::pace(&g.queue);
+    }
+    out
+}
+
+/// [`end_window_frame`] for a target that is no surface. The replay worker finishes the frame while the page goes on. The host
+/// limits how many are on their way.
+pub fn end_offscreen_frame() -> WindowFrame {
+    match hand_over_frame(&mut None, false, || {}) {
+        Some(out) => out,
+        None => end_window_frame(),
+    }
+}
+
+fn finish_window_frame() -> WindowFrame {
     if let Err(e) = materialize_window_canvas() {
         gpu::report(gpu::ErrKind::Internal, format!("window surface acquire: {e}"));
     }
@@ -883,18 +919,23 @@ pub fn end_window_frame_present(frame: wgpu::SurfaceTexture) -> WindowFrame {
     if let Some(out) = present_from_worker(&mut frame, || {}) {
         return out;
     }
-    let out = end_window_frame();
-    if let (Some(frame), Some(g)) = (frame, gpu::get()) {
-        if out.drew && !gpu::is_lost() {
-            g.queue.present(frame);
-        }
+    match frame {
+        Some(frame) => end_and_show_window_frame(frame),
+        None => end_window_frame(),
     }
-    out
 }
 
 /// Let the replay worker finish and present the frame while the page goes on with the next one. `before` runs once
 /// the previous image is on its way to the screen. None leaves the frame and the page's work with the caller.
 pub fn present_from_worker(frame: &mut Option<wgpu::SurfaceTexture>, before: impl FnOnce()) -> Option<WindowFrame> {
+    let out = hand_over_frame(frame, true, before)?;
+    if let Some(g) = gpu::get() {
+        gpu::pace(&g.queue);
+    }
+    Some(out)
+}
+
+fn hand_over_frame(frame: &mut Option<wgpu::SurfaceTexture>, shown: bool, before: impl FnOnce()) -> Option<WindowFrame> {
     if let Err(e) = materialize_window_canvas() {
         gpu::report(gpu::ErrKind::Internal, format!("window surface acquire: {e}"));
     }
@@ -910,8 +951,13 @@ pub fn present_from_worker(frame: &mut Option<wgpu::SurfaceTexture>, before: imp
         if !drew || gpu::is_lost() || !st.replay.pending() {
             return None;
         }
+        let image = frame.take();
+        // A canvas of another size needs an image to be copied into. The host copies it where there is none.
+        if image.is_none() && (shown || scaled.is_some()) {
+            return None;
+        }
         let blitted = scaled.is_some();
-        let picture = replay::Picture { frame: frame.take()?, canvas: scaled };
+        let picture = image.map(|frame| replay::Picture { frame, canvas: scaled });
         let mut release = Vec::new();
         for c in st.canvases.iter().flatten() {
             if c.current != 0 && c.owned.as_ref().map(|o| o.0) != Some(c.current) {

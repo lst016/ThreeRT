@@ -358,6 +358,18 @@ fn collect_in_steps() {
     }
 }
 
+/// The exit code of a program whose GPU was lost
+const LOST: i32 = 4;
+
+/// Whether the program has to end: a lost device does not come back, and without it nothing is drawn or finished.
+fn lost() -> bool {
+    let lost = webgpu::gpu::is_lost();
+    if lost {
+        eprintln!("[threert-webgpu-sample] ends: {}", webgpu::gpu::lost_reason().unwrap_or_default());
+    }
+    lost
+}
+
 fn main() {
     #[cfg(not(target_vendor = "apple"))]
     collect_in_steps();
@@ -401,6 +413,11 @@ fn main() {
     let runtime = std::fs::read_to_string(&o.runtime).unwrap_or_else(|e| panic!("read {}: {e}", o.runtime));
 
     let code = Code { runtime, script };
+    // A measurement starts the same every time.
+    #[cfg(feature = "hybrid")]
+    if !(o.demo.bench || o.demo.offscreen_bench) {
+        window::mark_rays(&o.script, &code);
+    }
     #[cfg(feature = "hybrid")]
     if o.demo.window {
         let code = window::run(&o, &code);
@@ -437,7 +454,7 @@ fn main() {
         }
         webgpu::set_window_target(off.texture(), lw, lh);
         f();
-        let fr = webgpu::end_window_frame();
+        let fr = if pipelined { webgpu::end_offscreen_frame() } else { webgpu::end_window_frame() };
         if fr.drew {
             last_opaque = fr.opaque;
             #[cfg(feature = "hybrid")]
@@ -468,6 +485,8 @@ fn main() {
     turn(&mut || eval_failed = !page.run(&o, &code));
     if eval_failed {
         drop(page);
+        #[cfg(feature = "hybrid")]
+        webgpu::ray::leave();
         std::process::exit(1);
     }
 
@@ -507,6 +526,12 @@ fn main() {
         if start.elapsed().as_secs_f64() > o.timeout {
             eprintln!("[threert-webgpu-sample] timeout after {}s", o.timeout);
             break 3;
+        }
+        if lost() {
+            // No picture and no measurement is left to finish.
+            #[cfg(feature = "hybrid")]
+            webgpu::ray::leave();
+            std::process::exit(LOST);
         }
         rt::drain();
         jsc::chores(c);
@@ -622,6 +647,8 @@ fn main() {
         start.elapsed().as_secs_f64() * 1000.0
     );
     drop(page);
+    #[cfg(feature = "hybrid")]
+    webgpu::ray::leave();
     #[cfg(feature = "hybrid")]
     saves::flush();
     std::process::exit(code);

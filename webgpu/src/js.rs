@@ -445,6 +445,78 @@ pub fn install(c: Ctx, native: Value) {
                 ))
             }),
         );
+        // rayStatus() → generation * 4 + (0 trace, 1 paused, 2 off, 3 off because an earlier run did not end well)
+        o.set(
+            c,
+            "rayStatus",
+            c.function(|c, _, _| {
+                let g = gpu()?;
+                let (generation, rays) = with(|st| crate::ray::status(st, g.as_ref()));
+                Ok(c.num(f64::from(generation) * 4.0 + f64::from(rays as u8)))
+            }),
+        );
+        // rayCrash() → what happened to an earlier run, or null
+        o.set(
+            c,
+            "rayCrash",
+            c.function(|c, _, _| Ok(crate::ray::mark::crash().map_or_else(|| c.null(), |text| c.str(&text)))),
+        );
+        // forgetRayCrash(): rays may be tried again
+        o.set(
+            c,
+            "forgetRayCrash",
+            c.function(|c, _, _| {
+                crate::ray::mark::forget();
+                Ok(c.undefined())
+            }),
+        );
+        // confirmRays(scene, number, known, looks | null, length) → as the state of rayStatus, or 8: the queue confirms the
+        // scene itself, and the page goes on. Between a build and the rays through it. (`crate::ray::Asked`)
+        o.set(
+            c,
+            "confirmRays",
+            c.function(|c, _, _a| {
+                let g = gpu()?;
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                if _a.len() >= 5 {
+                    let words = ids(c, arg(_a, 3), u(c, _a, 4) as usize);
+                    let asked = crate::ray::Asked {
+                        scene: u(c, _a, 0), number: u(c, _a, 1), known: u(c, _a, 2), looks: &words,
+                    };
+                    if with(|st| crate::ray::hand_over(st, g.as_ref(), &asked)) {
+                        return Ok(c.num(8.0));
+                    }
+                }
+                let rays = with(|st| crate::ray::confirm(st, g.as_ref()));
+                Ok(c.num(f64::from(rays as u8)))
+            }),
+        );
+        // rayTimes() → [starts, (plan, index, milliseconds)…] of the parts of dispatches (TILE in cmd.rs) since the last
+        // call. Only where a long command buffer is stopped by the system: elsewhere the renderer does not cut them.
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            o.set(c, "rayTimes", c.function(|c, _, _| {
+                let g = gpu()?;
+                let mut out = vec![c.num(f64::from(crate::ray::starts()))];
+                for (plan, index, time) in gpu::tile_times(&g.device) {
+                    out.extend([c.num(f64::from(plan)), c.num(f64::from(index)), c.num(time)]);
+                }
+                Ok(c.array(&out))
+            }));
+            #[cfg(all(feature = "gpu-fault-test", target_os = "macos"))]
+            if let Some((columns, rows)) = gpu::fixed_tiles() {
+                o.set(c, "rayTiles", c.array(&[c.num(f64::from(columns)), c.num(f64::from(rows))]));
+            }
+        }
+        // traceRays(): the frame being recorded traces rays
+        o.set(
+            c,
+            "traceRays",
+            c.function(|c, _, _| {
+                crate::ray::traces();
+                Ok(c.undefined())
+            }),
+        );
         o.set(
             c,
             "buildRayScene",
@@ -553,6 +625,7 @@ pub fn install(c: Ctx, native: Value) {
         ("pushErrorScope", push_error_scope),
         ("popErrorScope", pop_error_scope),
         ("takeErrors", take_errors),
+        ("deviceLost", device_lost),
         ("memoryReport", memory_report),
         ("reportError", report_error),
         ("release", release),
@@ -941,7 +1014,10 @@ fn map_async(c: Ctx, a: &[Value]) -> NativeResult {
             if end == off {
                 done.finish(0);
             } else {
-                buffer.slice(off..end).map_async(m, move |r| done.finish(u32::from(r.is_err())));
+                buffer.slice(off..end).map_async(m, move |r| {
+                    // What a lost device still wrote into the buffer is not a result.
+                    done.finish(u32::from(r.is_err() || gpu::is_lost()))
+                });
             }
         });
         Ok(())
@@ -1616,10 +1692,10 @@ fn compute_pipeline(c: Ctx, a: &[Value]) -> Result<Result<u32, String>, String> 
     let spec = desc::compute_pipeline(&json(c, a, 0)?)?;
     Ok(with(|st| -> Result<u32, String> {
         let inputs = spec.resolve(&st.slab)?;
-        let label = spec.label.clone();
+        let (label, rays) = (spec.label.clone(), inputs.rays);
         let cache = st.pipeline_cache.as_ref().or_else(|| g.cache()).cloned();
         let pipeline = st.compiler(&g).later(move |device| spec.build(device, &inputs, cache.as_ref()));
-        Ok(st.slab.insert(Res::ComputePipeline(crate::res::ComputeRes { pipeline, label })))
+        Ok(st.slab.insert(Res::ComputePipeline(crate::res::ComputeRes::new(pipeline, label, rays))))
     }))
 }
 
@@ -2297,6 +2373,14 @@ fn take_errors(c: Ctx, _a: &[Value]) -> NativeResult {
         out.push(c.str(&m));
     }
     Ok(c.array(&out))
+}
+
+/// deviceLost() → why the device is lost, or null
+fn device_lost(c: Ctx, _a: &[Value]) -> NativeResult {
+    if !gpu::is_lost() {
+        return Ok(args::null(c));
+    }
+    Ok(c.str(&gpu::lost_reason().unwrap_or_default()))
 }
 
 /// release(ids, n): the page dropped these objects.

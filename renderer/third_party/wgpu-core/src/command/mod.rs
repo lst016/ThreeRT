@@ -15,6 +15,7 @@ mod clear;
 mod compute;
 mod compute_command;
 mod draw;
+mod empty_slots;
 mod encoder;
 mod encoder_command;
 mod memory_init;

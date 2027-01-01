@@ -188,7 +188,7 @@ function singleMedium(program:boolean) {
     let pathLength = length(b-a);
     let width = span.y-span.x;
     ${program ? `
-    let steps = abs(source.z);
+    let steps = clamp(abs(source.z), 1.0, 64.0);
     let stepSize = pathLength*width/steps;
     let direction = (b-a)/max(pathLength,1e-8);
     let start = mix(a,b,span.x);
@@ -221,7 +221,7 @@ fn sceneTransmission(distance: f32) -> f32 {
 fn mediumSegment(a: vec3f, b: vec3f, distance: f32, sceneFog: bool${cases && ", mirror: bool"}) -> Air {
   var medium = Air(vec3f(0),vec3f(1));
   ${local === 1 ? singleMedium(!!cases) : local ? `
-  let count = params.mediaCount;
+  let count = min(params.mediaCount, ${volumeCapacity}u);
   let pathLength = length(b-a);
   var spans: array<vec2f,${volumeCapacity}>;
   var sources: array<vec4f,${volumeCapacity}>;

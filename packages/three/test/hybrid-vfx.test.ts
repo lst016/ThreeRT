@@ -8,7 +8,7 @@ import { Fn, attribute, billboarding, float, instanceIndex, instancedArray, inst
 import { softParticles } from "three/addons/tsl/utils/SoftParticles.js";
 import { LineGeometry } from "three/addons/lines/LineGeometry.js";
 import { Line2 } from "three/addons/lines/webgpu/Line2.js";
-import { ParticlePass, compileParticles, particleDraw } from "../src/hybrid/passes/prepare/particles.ts";
+import { particleWGSL, ParticlePass, compileParticles, particleDraw } from "../src/hybrid/passes/prepare/particles.ts";
 import { compileVolume, volumeShape } from "../src/hybrid/tables/materials/volumes.ts";
 import { effectSettings } from "../src/hybrid/scene/effects.ts";
 import { blendLayer, materialIssue } from "../src/hybrid/scene/sections.ts";
@@ -251,6 +251,11 @@ test("GPU attributes can feed both placement and shading without per-particle ho
   assert.deepEqual(batch.plan.carried,[1]);
   assert.match(batch.plan.program.code,/particleAttribute\(hit/);
   assert.match(batch.plan.program.particle!.code,/partInput\(/);
+  // Fast math may drop a comparison that asks for NaN, and hidden ones in one point would be a box full of triangles.
+  const text=particleWGSL(batch.plan,batch.preview!);
+  assert.match(text,/let shown = q\.visible && allWithinReach\(c\) && allWithinReach\(x\) && allWithinReach\(y\);/);
+  assert.equal(text.match(/^  corner\(base(\+\du)?,select\(lostCorner\(base\1\),quad\[[0-3]\],shown\)\);$/gm)?.length,6);
+  assert.ok(!text.includes("1e18"));
   o.count++;
   assert.deepEqual(p.add(o,m,{}),{reason:"effect-range",slot:"",needs:[]});
   o.count=0;

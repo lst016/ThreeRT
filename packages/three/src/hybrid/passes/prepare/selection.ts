@@ -13,8 +13,10 @@ import {
   geometryIssue,
   hitMaterial,
   materialIssue,
+  ownVertices,
   type PositionGroup,
   rayCutout,
+  receivesOnly,
   type Surface,
   transmits,
 } from "../../scene/sections.ts";
@@ -38,6 +40,21 @@ export interface SelectionInput {
   reflections?: ReflectionPass;
 }
 
+const shapeWarnings: Partial<Record<string, string>> = {
+  "dropped-values": "the script no longer has the values of its position or index",
+  "position-not-finite": "its position holds a value that is not finite",
+  "position-one-point": "all of its corners lie in one point",
+  "index-out-of-bounds": "its index names a corner that it does not have",
+};
+const misshapen = new WeakMap<THREE.Object3D, string>();
+/** Tells once of a mesh that could take the GPU down with it, and by its name. */
+function warnShape(o: THREE.Mesh, issue: string) {
+  const text = shapeWarnings[issue];
+  if (!text || misshapen.get(o) === issue) return;
+  misshapen.set(o, issue);
+  console.warn(`ThreeRT: rays do not meet "${o.name || o.parent?.name || o.type}": ${text}.`);
+}
+
 /** There is one of these, and the next mesh takes it over. */
 export class SectionSelection {
   private readonly input: Readonly<SelectionInput>;
@@ -55,6 +72,8 @@ export class SectionSelection {
   animated = false;
   colorMorph = false;
   parts: Part[] = [];
+  /** Drawn in the rays' light, met by none. */
+  lit: Part[] = [];
   /** What there is among the parts. */
   glass = false;
   layers = false;
@@ -79,6 +98,7 @@ export class SectionSelection {
     // compiling a material or retaining the previous frame's geometry.
     if (!copies) return false;
     const issue = geometryIssue(o);
+    if (issue) warnShape(o, issue);
     const instanceMorph = o instanceof THREE.InstancedMesh && !!o.morphTexture;
     const pose = !issue && !batch && meshPose(o, this.input.device.limits);
     const animated = instanceMorph || pose || (!issue && !batch && !effect && storedVertices(o.geometry));
@@ -95,12 +115,13 @@ export class SectionSelection {
     this.animated = animated;
     this.colorMorph = animated && !!o.geometry.morphAttributes.color?.length;
     this.parts = [];
+    this.lit = [];
     this.glass = this.layers = this.tinted = this.opaque = this.masked = this.decals = false;
     this.mirrored = true;
     this.triangles = 0;
     if (split) for (const d of split.draws) this.visit(d.material, d.group, d.start, d.count);
     else drawSections(o, this.visit);
-    if (this.parts.length) return true;
+    if (this.parts.length || this.lit.length) return true;
     view.stats.skippedMeshes++;
     return false;
   }
@@ -113,11 +134,12 @@ export class SectionSelection {
     this.batch = undefined;
     this.batched = undefined;
     this.parts = [];
+    this.lit = [];
   }
 
   private readonly visit: Parameters<typeof drawSections>[1] = (material, group, start, count) => {
     const { renderer, effects, bounce, shadows, tintedShadows, deformations, reflections } = this.input;
-    const { view, o, effect, batch, batched, shadowOnly, copies, issue, animated, colorMorph, parts } = this;
+    const { view, o, effect, batch, batched, shadowOnly, copies, issue, animated, colorMorph, parts, lit } = this;
     const { hits, params, inspector, stats } = view;
     if (batch) count = batch.vertices;
     const decal = batch ? undefined : decalSettings(o, material);
@@ -139,9 +161,11 @@ export class SectionSelection {
       : !issue && (m.displacementMap || animated)
         ? deformations.displacement(m, animated)
         : undefined;
+    const receiver = !effect && !batch && !decal && !shadowOnly && receivesOnly(o, material);
     const reason = compositeOnly(o, material)
       ? "overlay"
-      : (issue ??
+      : ((receiver && (o.userData.threeRTTraced === false ? placed || animated : ownVertices(m)) ? "receive-only" : undefined) ??
+        issue ??
         (batched && group >= 0 ? "batched-mesh" : undefined) ??
         (program || m.displacementMap || animated ? deformationIssue(o, traced, vertex) : undefined) ??
         materialIssue(traced, bounce, decal, !!vertex || !!batch, layer) ??
@@ -187,7 +211,14 @@ export class SectionSelection {
         program.failure ?? (vertex ? "a mesh of its own (back faces are the outline of another one or a sky)" : "unknown vertex input"),
       ];
     }
-    if (reason) return;
+    if (reason) {
+      if (receiver) {
+        if (diagnostic) inspector!.receive(diagnostic);
+        if (discards) hits.discards.add(material);
+        lit.push({ material, traced: material, group, start, count, diagnostic, program: surface, side: material.side, discards });
+      }
+      return;
+    }
     if (!layer || !((effect || !blendLayer(o, m)) && mirroredOnly(effects, effect ?? o, m))) this.mirrored = false;
     // Transmissive surfaces participate in secondary paths only.
     if (decal) {

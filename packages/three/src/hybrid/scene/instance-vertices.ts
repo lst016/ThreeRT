@@ -33,7 +33,16 @@ export function trianglesPerCopy(length: number, sections?: Uint32Array) {
 // dispatch and one BLAS. A complete draw can address its copies by triangle.
 // Static instancing without a vertex graph still shares its prototype BLAS.
 const identity = new T.Matrix4().elements;
+/** How many of so many matrices have nothing but zeros in their three axes. */
+function withoutSize(m: ArrayLike<number>, count: number) {
+  let found = 0;
+  for (let i = 0; i < count*16; i += 16)
+    if (!m[i] && !m[i+1] && !m[i+2] && !m[i+4] && !m[i+5] && !m[i+6] && !m[i+8] && !m[i+9] && !m[i+10]) found++;
+  return found;
+}
 export class InstanceVertices {
+  /** Copies whose matrix has no size. All their corners are in one point, mostly that of the object. */
+  stacked = 0;
   readonly capacity: number;
   private active: number;
   get count() { return this.active; }
@@ -105,6 +114,7 @@ export class InstanceVertices {
         }
         device.queue.writeBuffer(this.buffer,0,columns,0,records*this.stride);
       }
+      this.stacked = m ? withoutSize(m.array,records) : 0;
       this.stamp.splice(0,this.stamp.length,...stamp);
       bytes=records*this.stride*4;
     } else if (morph && (this.weightVersion!==morph.version || this.textureVersion!==morph.source.version)) {

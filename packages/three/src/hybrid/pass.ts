@@ -30,7 +30,7 @@ import { SpecularAA } from "./passes/surfaces/specular-aa.ts";
 import { TextureBias } from "./passes/surfaces/texture-bias.ts";
 import { VisibilityPipelines } from "./passes/pipelines.ts";
 import { reportVariant, variantKey, visibilityVariant, type VariantSetup } from "./passes/variant.ts";
-import type { EffectShader, FeatureSwitches, VisibilityVariant } from "./shared/program.ts";
+import { coarseOcclusion, type EffectShader, type FeatureSwitches, type VisibilityVariant } from "./shared/program.ts";
 import { planSignals, type SignalPlan } from "./shared/signals.ts";
 import { TemporalFilter } from "./passes/history/temporal.ts";
 import { meteredGain } from "./scene/exposure.ts";
@@ -38,8 +38,10 @@ import { EmissionHistory, writeEnvironmentTint } from "./tables/lights/light-his
 import { ParticlePass } from "./passes/prepare/particles.ts";
 import { RayEffects } from "./scene/effects.ts";
 import { DeformationPass } from "./passes/prepare/deform.ts";
+import { confirmBuild } from "./scene/shape-check.ts";
 import { ReflectionEmitters } from "./passes/reflections/emitter-sampling.ts";
 import { EmitterFeedback, supportsEmitterFeedback } from "./passes/reflections/emitter-feedback.ts";
+import { candidateBudget } from "./passes/hits/alpha.ts";
 import type { HybridInspector } from "./tables/diagnostics.ts";
 import { displaySurface, fitsSurface, normalTarget, surfaceLayout, type NormalTarget, type SurfaceLayout } from "./passes/surfaces/gbuffer.ts";
 import { NormalMaterials, SurfaceContext } from "./passes/surfaces/prepass.ts";
@@ -48,6 +50,7 @@ import { steadyVelocity } from "./passes/surfaces/steady.ts";
 import { RayChunks } from "./tables/rays/chunks.ts";
 import { MAX_INSTANCES } from "./passes/prepare/crowds.ts";
 import { DepthSeed } from "./passes/surfaces/depth-seed.ts";
+import type { ProbeTurns } from "./passes/indirect/probes.ts";
 import { Access, RenderGraph, type Handle, type Resources } from "./graph/graph.ts";
 import type { Kernel, Shader } from "./graph/shader.ts";
 import { ReflectionPass } from "./passes/reflections/reflections.ts";
@@ -211,6 +214,8 @@ export class VisibilityPass {
   private readonly raySpread?: number;
   private readonly reflectionRoughness?: number;
   private readonly solidPaths: boolean;
+  private readonly probeTurns: ProbeTurns;
+  private readonly radianceTurns: number;
   private readonly meshes: MeshDraws;
   private readonly chunks?: RayChunks;
   private readonly mask: ShadowMask;
@@ -241,7 +246,8 @@ export class VisibilityPass {
       renderer,
       a => attributeBuffer(renderer, a, 3),
       t => backend.get(t).texture,
-      errorOf
+      errorOf,
+      rays.confirms
     );
     steadyVelocity(renderer);
     fillVolumes(renderer);
@@ -252,6 +258,9 @@ export class VisibilityPass {
     this.closedProxies = !!options.closedProxies;
     this.raySpread = options.raySpread;
     this.reflectionRoughness = options.reflectionRoughness;
+    this.probeTurns = (1 / (options.probeRayShare ?? 1)) as ProbeTurns;
+    this.radianceTurns = 1 / (options.radianceRayShare ?? 1);
+    this.normals.leavesProxies = this.proxyTolerance > 0;
     const { maxShadowLights = 7 } = options;
     if (!Number.isInteger(maxShadowLights) || maxShadowLights < 1 || maxShadowLights > slotLimit)
       throw new RangeError("maxShadowLights must be an integer from 1 to " + slotLimit);
@@ -379,6 +388,7 @@ export class VisibilityPass {
       tintedShadows: options.tintedShadows,
       distantRefits: options.distantRefits,
       maxRayInstances: options.maxRayInstances,
+      leavesProxies: this.normals.leavesProxies,
       reflections: this.reflections,
       emitters: this.emitters,
       traceReflections: params.reflectionRays > 0 && options.reflectionGuide !== false,
@@ -462,8 +472,8 @@ export class VisibilityPass {
       buffers: this.traceBuffers(hits),
       rays: plan.rays,
       sky: hits.seesSky,
-      lights: stats.lights,
-      lightSlots: this.mask.slotsFor(stats.lights),
+      lights: this.shadowPlaces(stats.lights),
+      lightSlots: this.mask.slotsFor(this.shadowPlaces(stats.lights)),
       guide: stats.reflectionGuide,
       origins: surface.origins,
       deformed: surface.vertexMotion,
@@ -484,9 +494,12 @@ export class VisibilityPass {
       closedProxies: this.closedProxies,
       raySpread: this.raySpread,
       reflectionRoughness: this.reflectionRoughness,
+      probeTurns: this.probeTurns,
+      radianceTurns: this.radianceTurns,
       coverage: hits.coverage,
       paths: hits.paths,
       counters: this.probe,
+      candidates: candidateBudget(!!this.rays.confirms),
     });
     return { shaders: { key: switches + "|" + hits.shaderKey, switches, features, variant, signals, shader: hits.shader! }, code };
   }
@@ -993,14 +1006,14 @@ export class VisibilityPass {
     const far = (camera as THREE.PerspectiveCamera).far;
     params.secondaryDistance = this.secondaryDistance ?? (Number.isFinite(far) ? clamp(far, 1000, 1e8) : 1000);
     writeEnvironmentTint(params, scene, stats.tracedSky);
-    const { shadow, diffuse, reflection } = plan.rays.spread;
+    const { shadow, occlusion, diffuse, reflection } = plan.rays.spread;
     params.diffuseRays = variant.screenProbes ? 0 : raysOf(this.diffuseRays, rayShare * diffuse);
     params.reflectionRays = raysOf(most.reflectionRays, rayShare * reflection);
     // Less than one ray for each receiver: the roughest have none, whose reflections are missed the least.
     const wanted = Math.min(1, most.reflectionRays * rayShare * reflection);
     params.reflectionLimit = this.reflectionLimit.value = (this.reflectionRoughness ?? 1) * wanted ** 0.42;
     params.shadowSamples = raysOf(most.shadowSamples, rayShare * shadow);
-    params.occlusionSamples = raysOf(most.occlusionSamples, rayShare * shadow);
+    params.occlusionSamples = raysOf(most.occlusionSamples, rayShare * occlusion);
     params.exposure = Math.max(renderer.toneMappingExposure, 1e-5);
     // Shadows-only views have no list for the rays. Include all candidates
     // even when the view budget selects a different subset this frame.
@@ -1064,7 +1077,7 @@ export class VisibilityPass {
   }
 
   private light(view: ViewRecording, plan: FramePlan, signals: SignalPlan, feedback?: EmitterFeedback) {
-    const { graph, batch, variant, stats, scene, width, height } = view, { rayWidth, rayHeight } = stats;
+    const { graph, batch, variant, stats, scene, width, height } = view, { grid } = plan.rays;
     const { gbuffer, temporal, reflections } = this;
     const { interleavedAO, thinReflections, radianceCache, screenProbes, lightVolume, volumetricFog } = this.features.begin(variant);
     const { resolve } = batch;
@@ -1088,14 +1101,14 @@ export class VisibilityPass {
 
     // The rays write their own grid. The resolve expands it, and the history adds the last frames.
     const targets = temporal?.targets(graph, outputs, signals, !!batch.filterReflections) ?? outputs;
-    const lightWidth = Math.ceil(width / plan.rays.grid.receivers), lightHeight = Math.ceil(height / plan.rays.grid.receivers);
+    const { shadowRayWidth, shadowRayHeight } = stats, lightWidth = Math.ceil(width / grid.receivers), lightHeight = Math.ceil(height / grid.receivers);
     const traced = targets.map((target, i) => resolve ? graph.createTexture({
       name: "traced " + outputs[i].name, layers: target.shape.layers,
-      ...i ? { width: lightWidth, height: lightHeight, format: "rgba16float" } : { width: rayWidth, height: rayHeight, format: "rgba8unorm" },
+      ...i ? { width: lightWidth, height: lightHeight, format: "rgba16float" } : { width: shadowRayWidth, height: shadowRayHeight, format: "rgba8unorm" },
     }) : target);
     const color = variant.colored ? this.mask.recordTints(view, !!resolve) : undefined;
     const expansion: Resources = { visibility: targets[0], diffuseOut: targets[1], specularOut: targets[2], ...color?.expansion };
-    const cutouts = batch.testCutouts && this.cutouts, cutoutCells = cutouts?.begin(graph, rayWidth, rayHeight);
+    const cutouts = batch.testCutouts && this.cutouts, cutoutCells = cutouts?.begin(graph, shadowRayWidth, shadowRayHeight);
     const rayCounts = this.probe && graph.import("ray counts", this.probe.buffer);
     if (rayCounts) graph.addClear(rayCounts);
     const cache = radianceCache?.begin(view), probes = screenProbes?.begin(view);
@@ -1111,11 +1124,13 @@ export class VisibilityPass {
       cutoutCells, rayCounts, radiance: cache, lightSlots, ...probes,
     };
 
-    // The shadows take the occlusion of the same cells along, which has rays of its own.
-    const open = batch.traceOcclusion && graph.createTexture({ name: "traced occlusion", width: rayWidth, height: rayHeight, format: variant.stillOcclusion ? "rgba8unorm" : "r32float" });
+    // The shadows take the occlusion of the same cells along, which has rays of its own. A coarser one waits for the resolve.
+    const { occlusionRayWidth, occlusionRayHeight } = stats;
+    const open = batch.traceOcclusion && graph.createTexture({ name: "traced occlusion", width: occlusionRayWidth, height: occlusionRayHeight, format: variant.stillOcclusion ? "rgba8unorm" : "r32float" });
     const direct = { ...rays, occlusionOut: open, occlusionIn: open };
-    if (batch.traceOcclusion) view.dispatch(batch.traceOcclusion, direct, rayWidth, rayHeight);
-    view.dispatch(batch.traceShadows, direct, rayWidth, rayHeight);
+    if (batch.traceOcclusion) view.dispatch(batch.traceOcclusion, direct, occlusionRayWidth, occlusionRayHeight);
+    if (coarseOcclusion({ ...variant, grid })) expansion.occlusionIn = open;
+    view.dispatch(batch.traceShadows, direct, shadowRayWidth, shadowRayHeight);
     cutouts?.trace(graph, cutoutCells!, direct, batch.testCutouts!);
     Object.assign(expansion, interleavedAO?.record(view, rays));
     let queue: QueueFrame | undefined;
@@ -1223,6 +1238,7 @@ export class VisibilityPass {
     if (this.hits.shadowLayers.overflow) return "shadow-layers";
     if (!stats.instances) {
       if (!held) this.queue?.dispose();
+      this.deformations.recheck(this.graph, this.renderer.info.frame);
       this.draws.build(); // release slots when the last eligible object disappears
       stats.instanceUpdates = this.rays.changes;
       return held ? "pipeline-compiling" : "no-geometry";
@@ -1240,11 +1256,15 @@ export class VisibilityPass {
     stats.diffuseBounces = this.samplingPlan.bounces;
     stats.tracedSky = (!!this.bounce || !!this.features.parts.interleavedAO?.sky) && this.hits.seesSky;
     if (this.meshes.begin(scene, camera, this.temporal?.motion, this.viewVelocity)) this.resetAccumulation();
-    this.recordScene(camera, stats);
+    const unbuilt = this.recordScene(camera, stats);
+    if (unbuilt) return unbuilt;
+    // Something was drawn that nobody saw, with the rays of the frame before.
+    if (this.deformations.missedRays()) this.resetAccumulation();
     const draw = (color?: GPUTexture, finish?: (surfaces: NormalTarget) => void) => {
       this.selectSurface(stats, plan);
       const { graph, on, lights, size, gbuffer, hits: { seesSky } } = this;
-      graph.beginRecording(this.renderer.info.frame);
+      graph.beginRecording(this.renderer.info.frame, !!this.temporal && !this.temporal.hasPreviousView);
+      graph.setPicture(stats.outputWidth || stats.renderWidth, stats.outputHeight || stats.renderHeight);
       this.recordPicture(scene, camera, { stats, plan, on, lights, size, gbuffer, seesSky },
         () => this.trace(scene, camera, stats, plan, chosen, color));
       finish?.(gbuffer);
@@ -1267,7 +1287,7 @@ export class VisibilityPass {
   }
 
   /** The passes that prepare what the camera and the rays see. */
-  private recordScene(camera: THREE.Camera, stats: HybridStats) {
+  private recordScene(camera: THREE.Camera, stats: HybridStats): RasterReason | null {
     const { graph, particles, deformations } = this;
     graph.beginRecording(this.renderer.info.frame);
     // Before the GPU builds the ray scene, which the G-buffer does not need. After it the draws would wait for both.
@@ -1279,9 +1299,15 @@ export class VisibilityPass {
     }
     deformations.record(graph);
     stats.deformedVertices = deformations.dispatched;
+    stats.stackedCopies = deformations.stackedCopies;
     stats.deformationUploadBytes = deformations.bytes;
-    graph.addExternalPass("Ray scene", () => reportBuilds(stats, this.rays, this.draws.build()));
+    let unbuilt: RasterReason | null = null;
+    graph.addExternalPass("Ray scene", () => {
+      reportBuilds(stats, this.rays, this.draws.build());
+      unbuilt = confirmBuild(this.rays, deformations);
+    });
     graph.endRecordingAndExecute();
+    return unbuilt;
   }
 
   /** The passes of a picture, in order. */
@@ -1332,6 +1358,11 @@ export class VisibilityPass {
       if (separate) renderer.contextNode = previous;
     }
   };
+
+  /** How many shadows the view can have without another program: lights that wait for theirs have a place too. */
+  private shadowPlaces(lights: number) {
+    return Math.max(lights, this.draws.camera.shadowCandidates.length);
+  }
 
   private readonly seed: DepthSeed;
   // Every pixel of the G-buffer has to be a sample of the target. With a logarithmic depth the materials write their own,

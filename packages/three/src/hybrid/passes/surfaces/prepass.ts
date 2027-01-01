@@ -1,8 +1,8 @@
 import * as THREE from "three/webgpu";
-import { Discard, Fn, context, frontFacing, mrt, negateOnBackSide, normalWorldGeometry, output, positionWorld, uniform, vec3, vec4 } from "three/tsl";
+import { Discard, Fn, context, float, frontFacing, mrt, negateOnBackSide, normalWorldGeometry, output, positionWorld, uniform, vec3, vec4 } from "three/tsl";
 import { cameFromInWorld } from "../../../came-from.ts";
 import { isBatched } from "../../scene/batched.ts";
-import { cutout as hasCutout, type Surface } from "../../scene/sections.ts";
+import { cutout as hasCutout, ownVertices, untracedSurface, type Surface } from "../../scene/sections.ts";
 import { sourceGraph } from "../../shared/source.ts";
 import {
   packNormal,
@@ -92,6 +92,8 @@ export class NormalMaterials {
   /** For the guide of the glass. */
   readonly pane: boolean;
   constructor(pane = false) { this.pane = pane; }
+  /** Rays of a mesh that no ray meets pass what stands for it. */
+  leavesProxies = false;
   private readonly entries = new Map<number | string, Entry>();
   /** What the materials of one kind write. Three.js builds one shader for all that have the same nodes. */
   private readonly outputs = new Map<string, THREE.Node>();
@@ -139,10 +141,17 @@ export class NormalMaterials {
     pulled?: Pulled
   ) {
     const delta = vertices?.delta ?? (pulled && this.moves && (pulled.source ?? source).userData.threeRTMorph ? cameFromInWorld : undefined);
-    const position = vertices?.position;
+    // A receiver that no ray meets has no deformed copy: its own graph moves it here as in the camera's pass.
+    const own = !vertices && !pulled && ownVertices(source);
+    const authored = !vertices && !pulled && !own && !(source as Surface).vertexNode ? (source as Surface).positionNode : null;
+    const position = authored ? sourceGraph(source, authored) as THREE.Node<"vec3"> : vertices?.position;
     const mat = source as THREE.MeshStandardMaterial;
     const flat = !!mat.flatShading || !geometry.hasAttribute("normal");
-    const id = this.origins ? pulled?.surface : undefined;
+    // The same number that a cluster writes for a mesh that no ray meets, see `threeRTRayStart`. It takes few values, so
+    // there are few materials more. An origin of the material's own goes first.
+    const untraced = this.origins && this.leavesProxies && !pulled && object?.userData.threeRTTraced === false &&
+      !(source as Surface).receivedShadowPositionNode ? untracedSurface(object) : 0;
+    const id = this.origins ? pulled?.surface ?? (untraced ? float(untraced) : undefined) : undefined;
     const origin = this.origins && !this.scalar && !id ? ((source as Surface).receivedShadowPositionNode ?? null) : null;
     // A meshlet batch draws with its own material. Eligibility was decided
     // for the application's material behind it.
@@ -156,16 +165,17 @@ export class NormalMaterials {
     // 48 geometry variants per material and shading output combination.
     const base = mat.side + (flat ? 3 : 0) + (grouped ? 6 : 0) + (cutout ? 12 : 0) + (this.attachments ? 24 : 0);
     const flags = Number(surface) + 2 * Number(albedo) + 4 * Number(coat) + 8 * Number(apart);
-    const variant = grouped || cutout || origin || shaded || pulled || placed ? base + 48 * (flags + 16 * (mat.id + 1)) : base;
+    const variant = grouped || cutout || origin || shaded || pulled || own || placed ? base + 48 * (flags + 16 * (mat.id + 1)) : base;
     const key = pulled ? variant + (this.scalar ? "r" : "s") + (delta ? "m" : "") + (id?.id ?? "") + ":" + (pulled.row?.id ?? "") :
-      delta || position ? variant + ":" + (delta?.id ?? "") + ":" + (position?.id ?? "") : variant;
+      delta || position ? variant + ":" + (delta?.id ?? "") + ":" + (position?.id ?? "") + (untraced ? ":" + untraced : "") :
+      own ? variant + ":own" + (untraced ? ":" + untraced : "") : untraced ? variant + "::" + untraced : variant;
     const entry = this.entries.get(key) ??
-      this.create(key, source, { flat, grouped, shaded, position, pulled, motion, output: cutout || this.attachments, own: variant !== base });
+      this.create(key, source, { flat, grouped, shaded, position, pulled, motion, output: cutout || this.attachments, own: variant !== base || !!authored });
     const normal = entry.material;
     if (this.cachePerFrame && entry.view === this.view) return normal;
     entry.frame = this.frame;
     entry.view = this.view;
-    if ((shaded || placed) && entry.version !== source.version) {
+    if ((shaded || placed || own) && entry.version !== source.version) {
       normal.needsUpdate = true;
       entry.version = source.version;
     }
@@ -241,6 +251,11 @@ export class NormalMaterials {
       normal.contextNode = draw.contextNode;
       normal.positionNode = draw.positionNode;
     } else if (position) normal.positionNode = position;
+    else if (ownVertices(source)) {
+      const drawn = source as THREE.NodeMaterial, key = normal.customProgramCacheKey;
+      normal.setupPosition = builder => drawn.setupPosition(builder);
+      normal.customProgramCacheKey = () => key.call(normal) + drawn.customProgramCacheKey();
+    }
     normal.fog = normal.toneMapped = false;
     // Geometry and coverage only. MeshBasicNodeMaterial normally sets
     // lights=true even though its outgoing color is unlit.

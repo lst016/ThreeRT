@@ -2,6 +2,9 @@
 //! current geometries and one TLAS. Both are built on the same queue, from the
 //! same buffers, as the page's draws.
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 use threert_rt_scene::{BuildMode, Faces, InstanceLayout, MeshUsage, RayScene, TriangleBuffers, TriangleMesh, UpdatePolicy};
 
 use crate::res::{MapState, Res, Slab};
@@ -25,6 +28,8 @@ pub(crate) mod chunks;
 pub(crate) mod crowds;
 pub(crate) mod pack;
 pub(crate) mod placing;
+pub mod guard;
+pub mod mark;
 mod refresh;
 
 // This text is linked only by the native ray-query feature. Its source is
@@ -74,6 +79,8 @@ struct GeometryEntry {
     references: usize,
     /// In place, since its last build.
     updates: u32,
+    /// The scene build that has written it last, see [`Finished`]
+    written: u64,
 }
 
 /// A build reserves about twice what its structure turns out to need. Structures that are not edited are copied into
@@ -508,6 +515,11 @@ pub(crate) fn build(
 ) -> Result<BuildStats, String> {
     let g = g.as_ref();
     ask_sizes(g, st, id);
+    // The first build counts as well: it can be stopped, and what follows can hang.
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(mark::arm);
+    guard().builds();
+    let number = finished().begin();
     let limit = MAX_INSTANCES.min(g.capabilities.max_instances as usize);
     let max_parts = g.device.limits().max_blas_geometry_count;
     let Some(Res::RayScene(old)) = st.slab.get(id) else {
@@ -585,7 +597,7 @@ pub(crate) fn build(
                 scene.policy.deforming()
             } else if input.positions.usage().contains(wgpu::BufferUsages::STORAGE) {
                 MeshUsage::Dynamic
-            } else if batched || (PACKS && input.triangles() >= PACKED_TRIANGLES) {
+            } else if (batched && COMPACTS) || (PACKS && input.triangles() >= PACKED_TRIANGLES) {
                 MeshUsage::Compactable // (`prebuild` waits for it anyway)
             } else {
                 MeshUsage::Static
@@ -595,6 +607,7 @@ pub(crate) fn build(
                 revisions: None,
                 references: 0,
                 updates: 0,
+                written: 0,
             }
         });
         if let Some(mut mode) = entry.blas.plan(entry.revisions.replace(revisions), revisions) {
@@ -604,13 +617,24 @@ pub(crate) fn build(
                 edited.insert(key.clone());
                 mode = BuildMode::Build;
             }
+            // An update reads what the last build wrote. One that the GPU has not reported yet may have been stopped halfway.
+            if WATCHED && !finished().has(entry.written) {
+                mode = BuildMode::Build;
+            }
+            entry.written = number;
             pending.push((key, input, mode));
         }
     }
     // Before anything is placed: packing replaces the structures it has built.
     let (mut prebuilt, mut refits) = (0, 0);
     if let (true, Some(budget)) = (batched, SCRATCH_BUDGET) {
-        (prebuilt, refits) = prebuild(g, &mut scene.geometries, &mut pending, budget);
+        guard().restart();
+        let Some(built) = prebuild(g, &mut scene.geometries, &mut pending, budget) else {
+            // The page asks `confirm` before it traces, and drops the scene.
+            guard().built(now(), false);
+            return Ok(BuildStats { commands: REBOUND, ..BuildStats::default() });
+        };
+        (prebuilt, refits) = built;
     }
     let capacity = required.max(1).next_power_of_two().min(limit) as u32;
     let rebound = match scene.tlas.as_mut() {
@@ -820,12 +844,257 @@ fn ask_sizes(g: &Gpu, st: &mut State, id: u32) {
     });
 }
 
+static GUARD: Mutex<guard::Guard> = Mutex::new(guard::Guard::new());
+
+static FINISHED: Mutex<refresh::Finished> = Mutex::new(refresh::Finished::new());
+
+fn finished() -> MutexGuard<'static, refresh::Finished> {
+    FINISHED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn guard() -> MutexGuard<'static, guard::Guard> {
+    GUARD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn now() -> Duration {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed()
+}
+
+/// Only Metal goes on after a failed command buffer. With Vulkan and D3D12 a failure loses the device, and nothing is
+/// gained by waiting for each frame.
+const WATCHED: bool = cfg!(any(target_os = "macos", target_os = "ios"));
+
+/// What the device's command buffers reported
+fn faults(_g: &Gpu) -> (guard::Faults, u64) {
+    let faults = guard::Faults { lost: crate::gpu::is_lost(), ..Default::default() };
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if let Some(f) = crate::gpu::metal_faults(&_g.device) {
+        let failures = f.failures();
+        return (guard::Faults {
+            // What was never submitted is as void as what was stopped.
+            interrupted: f.interrupted + f.withheld,
+            suspended: f.suspended,
+            slow: f.slow,
+            lost: faults.lost || f.fatal.is_some(),
+        }, failures);
+    }
+    (faults, 0)
+}
+
+/// The failures the page knows of, as the queue counts them: rays recorded before a later one do not go. (What was withheld
+/// is no failure of its own there.)
+static KNOWN: AtomicU64 = AtomicU64::new(0);
+
+/// Tells the guard what the device reported, and the log what follows from it.
+fn observe(g: &Gpu) -> (u32, guard::Rays) {
+    static TOLD: Mutex<(u32, guard::Rays)> = Mutex::new((0, guard::Rays::Trace));
+    let mut guard = guard();
+    let (faults, failures) = faults(g);
+    if KNOWN.swap(failures, Ordering::Relaxed) != failures {
+        finished().failed();
+    }
+    let state = guard.observe(now(), faults);
+    let state = (guard.generation(), state);
+    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    if *told != state {
+        eprintln!("[rays] {}", match state.1 {
+            guard::Rays::Trace => "the GPU is quiet again: ray tracing starts, with a new scene",
+            guard::Rays::Paused => "the GPU did not finish the last frame in time: ray tracing pauses",
+            guard::Rays::Off | guard::Rays::Refused => {
+                "the GPU cannot take it: ray tracing stays off until the program is started again"
+            }
+        });
+        if state.1 != guard::Rays::Trace {
+            mark::failed(state.1 == guard::Rays::Off);
+        }
+        *told = state;
+    }
+    state
+}
+
+/// Whether the next frame may trace rays, and the generation of the structures it may trace. In the first frames
+/// after a start this waits until the one before has finished, see [`guard::CAREFUL_FRAMES`].
+pub(crate) fn status(st: &mut State, g: &Gpu) -> (u32, guard::Rays) {
+    if mark::crash().is_some() {
+        return (guard().generation(), guard::Rays::Refused);
+    }
+    let trust = mark::due();
+    if WATCHED && (trust || guard().must_wait()) {
+        let finished = finish(st, g);
+        guard().waited(now(), finished);
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if trust && finished {
+            crate::gpu::settle_metal(&g.device);
+        }
+    }
+    let state = observe(g);
+    // (A failure since the last frame has started the count again.)
+    if trust && mark::due() && state.1 == guard::Rays::Trace {
+        mark::trust();
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if state.1 == guard::Rays::Trace && crate::gpu::has_line(&g.queue) {
+        // Everything recorded without knowing of the last failure is gone: tracing has paused since.
+        static ALLOWED: AtomicU64 = AtomicU64::new(u64::MAX);
+        let known = KNOWN.load(Ordering::Relaxed);
+        if ALLOWED.swap(known, Ordering::Relaxed) != known {
+            crate::gpu::allow_rays(&g.queue, known);
+        }
+    }
+    state
+}
+
+/// The program ends: waits for the last frame, and then knows whether the next run may begin with rays. To be called on
+/// every way out that is not a crash.
+pub fn leave() {
+    if !mark::used() {
+        return;
+    }
+    let Some(g) = crate::gpu::get() else { return };
+    let wait = wgpu::PollType::Wait { submission_index: None, timeout: Some(LAST_WAIT) };
+    if g.device.poll(wait).is_ok() {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        crate::gpu::settle_metal(&g.device);
+    } else {
+        mark::failed(true);
+    }
+    observe(&g);
+    mark::leave();
+}
+
+/// A player who closes the program does not wait longer for a GPU that hangs.
+const LAST_WAIT: Duration = Duration::from_secs(3);
+
+/// Whether every frame is confirmed, as [`guard::Guard::must_confirm`] says. `THREERT_RAYS_CONFIRM=start` confirms only
+/// the first ones, to measure what this costs. That can hang the GPU of a Mac.
+fn confirms_each() -> bool {
+    static EACH: OnceLock<bool> = OnceLock::new();
+    *EACH.get_or_init(|| std::env::var("THREERT_RAYS_CONFIRM").as_deref() != Ok("start"))
+}
+
+/// The scene that is about to be traced, for a queue that confirms it by itself
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) struct Asked<'a> {
+    pub scene: u32,
+    /// Counts its builds
+    pub number: u32,
+    /// The last build whose broken shapes the page has left out
+    pub known: u32,
+    /// What the GPU writes about the shapes it worked out: `buffer, n` and `n` places in it, with [`MANY`]
+    pub looks: &'a [u32],
+}
+/// The highest bit of a place: the shape has so many corners that they may not all be in one point.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) const MANY: u32 = 1 << 31;
+
+/// Has the queue confirm the scene, and lets the page go on: the same rule as [`confirm`], but nobody waits for the GPU except
+/// the thread that commits. When a build failed, or a shape is broken, that thread leaves out the rays of this frame and does
+/// not show its image. The page learns of the first from [`status`], and of the second from its own look at the shapes.
+/// `false`: the page has to wait. So it does in the first frames after a start, and where a timer or an error scope needs its
+/// commands in place.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) fn hand_over(st: &mut State, g: &Gpu, asked: &Asked) -> bool {
+    if guard().careful() || !confirms_each() || !crate::gpu::has_line(&g.queue) || !crate::replay::concurrent(st) {
+        return false;
+    }
+    let mut looks = crate::gpu::Looks::new();
+    let mut rest = asked.looks;
+    while let [buffer, count, tail @ ..] = rest {
+        let count = *count as usize;
+        if tail.len() < count {
+            return false;
+        }
+        let (places, next) = tail.split_at(count);
+        let Ok(buffer) = st.slab.buffer(*buffer) else { return false };
+        if !looks.add(&buffer.buf, places.iter().map(|p| (p & !MANY, p & MANY != 0)).collect()) {
+            return false;
+        }
+        rest = next;
+    }
+    let built = wgpu::hal::metal::Built {
+        scene: asked.scene,
+        number: asked.number.into(),
+        known: asked.known.into(),
+    };
+    let (failures, number) = (KNOWN.load(Ordering::Relaxed), finished().last());
+    // It looks at the shapes once everything before the rays has left the GPU without a failure.
+    let whole = move || {
+        finished().confirm(number);
+        looks.whole()
+    };
+    crate::replay::after_submit(st, g, move |queue, _| crate::gpu::confirm_rays(queue, failures, built, whole));
+    guard().handed_over();
+    true
+}
+
+/// Asked after a scene was built and before it is traced. This waits until the GPU has built it: rays through a structure
+/// whose build was stopped halfway may never come back.
+pub(crate) fn confirm(st: &mut State, g: &Gpu) -> guard::Rays {
+    if WATCHED && guard().must_confirm(confirms_each()) {
+        #[cfg(all(feature = "gpu-fault-test", target_os = "macos"))]
+        let start = Instant::now();
+        let done = finish(st, g);
+        #[cfg(all(feature = "gpu-fault-test", target_os = "macos"))]
+        crate::gpu::CONFIRMED.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        guard().built(now(), done);
+        let rays = observe(g).1;
+        if done {
+            let mut finished = finished();
+            let last = finished.last();
+            finished.confirm(last);
+        }
+        // The page has looked for broken shapes itself.
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if rays == guard::Rays::Trace && crate::gpu::has_line(&g.queue) {
+            crate::gpu::allow_rays(&g.queue, KNOWN.load(Ordering::Relaxed));
+        }
+        return rays;
+    }
+    guard::Rays::Trace
+}
+
+/// Changes when the times of earlier frames say nothing about the next one.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) fn starts() -> u32 {
+    guard().starts()
+}
+
+/// The frame being recorded traces rays.
+pub(crate) fn traces() {
+    guard().trace();
+    mark::traced();
+}
+
+/// Sends what the page recorded so far, and waits until the GPU is done with it and all of its failures are known. `false`
+/// when it takes too long.
+fn finish(st: &mut State, g: &Gpu) -> bool {
+    crate::flush_writes_now(st, g);
+    // The worker has to submit it first.
+    crate::replay::snapshot(st);
+    let wait = wgpu::PollType::Wait { submission_index: None, timeout: Some(guard::CAREFUL_WAIT) };
+    let finished = g.device.poll(wait).is_ok();
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if finished {
+        crate::gpu::settle_metal(&g.device);
+    }
+    finished
+}
+
 /// Build scratch is allocated for every BLAS of a build call at once and released only when the
 /// GPU is done with that submission. Android drivers ask for a lot of it (Adreno 740: 512 bytes per
 /// triangle, four times the BLAS), so a large scene built in one call (EdinburghRT: 5.1 M
 /// triangles, 2.6 GB of scratch) exhausts a handheld's memory and takes Android down with it. There,
-/// new BLASes go out in batches of bounded scratch. Other platforms keep a single build per frame.
-const SCRATCH_BUDGET: Option<u64> = if cfg!(target_os = "android") { Some(256 << 20) } else { None };
+/// new BLASes go out in batches of bounded scratch. So they do on Metal, for another reason: there, a command buffer that
+/// takes long is stopped, and rays through the BLASes it was building may hang the GPU (guard.rs). Other platforms keep a
+/// single build per frame.
+const SCRATCH_BUDGET: Option<u64> = if cfg!(target_os = "android") || WATCHED { Some(256 << 20) } else { None };
+/// The triangles of one batch. On Metal no more than a frame may build without batches, so that no batch takes long.
+const BATCH_LIMIT: u64 = if WATCHED { BATCH_TRIANGLES } else { u64::MAX };
+/// How long the GPU may take for a batch. Android's drivers fail a hung one by losing the device.
+const BATCH_WAIT: Option<Duration> = if WATCHED { Some(guard::CAREFUL_WAIT) } else { None };
+/// Compacting takes a second submission and a copy for each batch. It is worth that where memory is short.
+const COMPACTS: bool = cfg!(target_os = "android");
 /// Transactions adding fewer triangles than this keep the single build in the frame's encoder.
 const BATCH_TRIANGLES: u64 = 256 * 1024;
 
@@ -835,20 +1104,28 @@ type Build = (Geometry, Mesh, BuildMode);
 /// and waited for so its scratch is freed before the next is allocated. Those which allow it are then
 /// copied into structures of the size they turned out to need, about half of what a build must reserve.
 /// Deforming meshes and the TLAS stay in the frame's encoder. Returns
-/// the number of BLASes built here and how many of them were refits.
-fn prebuild(g: &Gpu, geometries: &mut HashMap<Geometry, GeometryEntry>, pending: &mut Vec<Build>, budget: u64) -> (usize, usize) {
+/// the number of BLASes built here and how many of them were refits, or nothing when the GPU failed one of
+/// them or did not finish in time: then none of the scene may be traced.
+fn prebuild(g: &Gpu, geometries: &mut HashMap<Geometry, GeometryEntry>, pending: &mut Vec<Build>, budget: u64) -> Option<(usize, usize)> {
+    let before = faults(g);
+    let done = || {
+        let wait = wgpu::PollType::Wait { submission_index: None, timeout: BATCH_WAIT };
+        // The result on Android is ignored as before: the device reports its loss.
+        (g.device.poll(wait).is_ok() || !WATCHED) && faults(g) == before
+    };
     let (mut built, mut refits, mut packed) = (0, 0, false);
-    let sizes: Vec<u64> = pending
+    let sizes: Vec<(u64, u64)> = pending
         .iter()
-        .map(|(key, _, mode)| {
-            geometries[key].blas.handle().build_sizes().map_or(0, |s| {
+        .map(|(key, mesh, mode)| {
+            let scratch = geometries[key].blas.handle().build_sizes().map_or(0, |s| {
                 if *mode == BuildMode::Update { s.update_scratch_size } else { s.build_scratch_size }
-            })
+            });
+            (scratch, mesh.triangles())
         })
         .collect();
-    let mut submit = |batch: &mut Vec<Build>| {
+    let mut submit = |batch: &mut Vec<Build>| -> bool {
         if batch.is_empty() {
-            return;
+            return true;
         }
         let entries: Vec<_> = batch
             .iter()
@@ -873,33 +1150,38 @@ fn prebuild(g: &Gpu, geometries: &mut HashMap<Geometry, GeometryEntry>, pending:
         for key in &compactable {
             geometries[key].blas.handle().prepare_compaction_async(|_| {});
         }
-        let _ = g.device.poll(wgpu::PollType::wait_indefinitely());
+        if !done() {
+            return false;
+        }
         for key in &compactable {
             let m = &mut geometries.get_mut(key).unwrap().blas;
             packed |= m.compact_if_ready(&g.queue);
         }
+        true
     };
-    let (mut kept, mut batch, mut size) = (Vec::new(), Vec::new(), 0);
-    for (item, scratch) in std::mem::take(pending).into_iter().zip(sizes) {
+    let (mut kept, mut batch, mut limits) = (Vec::new(), Vec::new(), guard::Batch::new(budget, BATCH_LIMIT));
+    for (item, (scratch, triangles)) in std::mem::take(pending).into_iter().zip(sizes) {
         if item.0.deforming {
             kept.push(item);
             continue;
         }
-        if size + scratch > budget {
-            submit(&mut batch);
-            size = 0;
+        if limits.add(scratch, triangles) && !submit(&mut batch) {
+            return None;
         }
-        size += scratch;
         batch.push(item);
     }
-    submit(&mut batch);
+    if !submit(&mut batch) {
+        return None;
+    }
     if packed {
         // The copies go with the queue's next submission and must be done before a TLAS refers to them.
         g.queue.submit([]);
-        let _ = g.device.poll(wgpu::PollType::wait_indefinitely());
+        if !done() {
+            return None;
+        }
     }
     *pending = kept;
-    (built, refits)
+    Some((built, refits))
 }
 
 pub(crate) fn before_build(g: &Gpu, st: &mut State) {

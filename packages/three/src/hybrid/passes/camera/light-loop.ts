@@ -143,7 +143,30 @@ export type Solid = (builder: Builder) => boolean;
 export type AddLight = (builder: T.NodeBuilder, data: Data, vector: T.Node<"vec3">, radius: T.Node<"float">) => void;
 
 /** The rest of a light list, followed by the loop. */
-export class LoopedLights extends T.LightsNode {
+/** The traced shadow of a light that has none in a map. */
+export type RayShadow = (builder: Builder, light: T.Light) => T.Node<"vec3"> | undefined;
+
+/** The lights of a material, in the shadows that only rays find. */
+export class RayShadowedLights extends T.LightsNode {
+  rayShadow?: RayShadow;
+
+  // Nodes with equal hashes are shared. A light list must not stand in for
+  // the standard one it replaces.
+  override getHash(builder: T.NodeBuilder) {
+    return (this.rayShadow ? "rays-" : "") + super.getHash(builder);
+  }
+
+  protected shade(builder: T.NodeBuilder, node: T.Node, data: Data): Data {
+    const shadow = node instanceof T.AnalyticLightNode && node.light ? this.rayShadow?.(builder as unknown as Builder, node.light) : undefined;
+    return shadow ? { ...data, lightColor: (data.lightColor as T.Node<"vec3">).mul(shadow) } : data;
+  }
+
+  override setupDirectLight(builder: T.NodeBuilder, node: T.Node, data: Data) {
+    super.setupDirectLight(builder, node, this.shade(builder, node, data));
+  }
+}
+
+export class LoopedLights extends RayShadowedLights {
   loop!: LightLoop;
   shadow?: TracedShadow;
   solid?: Solid;

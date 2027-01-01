@@ -36,7 +36,7 @@ export interface HybridDraw {
   count: number;
   instances: number;
   coverage: Coverage;
-  role: "surface" | "shadow" | "blend" | "effect" | "volume" | "transmission" | "decal" | "raster" | "overlay";
+  role: "surface" | "shadow" | "blend" | "effect" | "volume" | "transmission" | "decal" | "receiver" | "raster" | "overlay";
   alphaTest: number;
   compiled: string[];
   /** Quality information, independent of which slots were compiled. */
@@ -59,6 +59,11 @@ export interface HybridReport {
 
 function action(reason: string) {
   if (reason === "surface-compiling") return "正在后台编译新材质。主画面保留此对象，编译完成前反射和间接光暂时没有它，不透光的物体仍有阴影。";
+  if (reason === "receive-only") return "只接收：主画面收光追的影子、遮蔽和反弹光，光线碰不到它。要投影或进倒影，另放一个 threeRTTraced 为 \"only\" 的简化网格。";
+  if (reason === "dropped-values") return "顶点或索引上传后，脚本里那份已经清空，光线场景建不出来，只接收光照。要进光线场景，保留这份数据。";
+  if (reason === "position-not-finite") return "顶点里有非数或无穷大，不建加速结构：光线进去会转不出来。检查生成顶点的代码。";
+  if (reason === "position-one-point") return "所有顶点在同一个点上，不建加速结构：光线要逐个试完所有三角形。检查顶点数据是否已清空或没写进去。";
+  if (reason === "index-out-of-bounds") return "索引指到不存在的顶点，不建加速结构。检查索引和顶点数。";
   if (reason === "drawing-pipeline") return "自定义绘制管线控制剔除和提交。本视图沿用原管线，未注入逐物体回调。";
   if (reason === "indirect-draw") return "间接绘制由 GPU 决定实际几何范围。主视图保留原绘制，光线跳过该对象。";
   if (reason === "ray-coverage") return "主视图保留 Three 覆盖率。光线按命中点估算像素宽度和线框边距，用单次采样近似散列和多重采样边缘。";
@@ -168,6 +173,23 @@ export class HybridInspector {
   keep(row: HybridDraw, reason: string) {
     this.reject(row, reason);
     row.coverage = "raster";
+  }
+
+  /** Drawn in the rays' light, met by none. The reason that it had for that stays in the list. */
+  receive(row: HybridDraw, reason?: string) {
+    row.coverage = "partial";
+    row.role = "receiver";
+    if (reason) row.issues.push(problem(reason));
+    if (!row.issues.some(i => i.reason === "receive-only")) row.issues.unshift(problem("receive-only"));
+  }
+
+  /** Its copies are in the ray scene as meshes of their own. */
+  batched(o: THREE.Object3D) {
+    for (const row of this.lookup.get(o)?.values() ?? []) if (row.role === "receiver") {
+      row.coverage = "full";
+      row.role = "surface";
+      row.issues.length = 0;
+    }
   }
 
   reject(row: HybridDraw, reason: string) {

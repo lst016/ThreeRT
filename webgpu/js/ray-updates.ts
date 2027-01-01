@@ -353,4 +353,29 @@ export class RayUpdates {
     if (result & RAY_REBOUND) this.version++;
     return pending ? result & ~RAY_REBOUND : -1;
   }
+
+  /** After `build`: sends the instances with these positions once more, met by no ray. Whether there were any. */
+  hide(positions: ReadonlySet<number>, send: (data: Uint32Array, length: number, sections?: Uint32Array) => BuildResult): boolean {
+    this.count = 0;
+    this.changed.clear();
+    for (let slot = 0; slot < this.high; slot++) {
+      const base = slot * RAY_STRIDE;
+      if (!positions.has(this.previous[base + 1]) || !this.previous[base + 8]) continue;
+      this.reserve();
+      this.words.set(this.previous.subarray(base, base + RAY_STRIDE), this.count);
+      this.words[this.count + 8] = 0;
+      const layout = this.layouts.get(slot);
+      if (layout) this.changed.set(slot, layout);
+      this.count += RAY_STRIDE;
+    }
+    const count = this.count;
+    if (count) {
+      const report = send(this.words, count, this.sections());
+      if (report[0] & RAY_REBOUND) this.version++;
+      for (let i = 0; i < count; i += RAY_STRIDE) this.previous[(this.words[i] & (MAX - 1)) * RAY_STRIDE + 8] = 0;
+    }
+    this.count = 0;
+    this.changed.clear();
+    return count > 0;
+  }
 }

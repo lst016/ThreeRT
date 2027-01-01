@@ -4,12 +4,14 @@ const reflections = ["rays", "screenHits", "hardwareHits", "reusedHits", "pathQu
   "transmissionCrossings", "reflectedSegments", "spectralRays", "attenuatedStops"] as const;
 const samples = ["receivers", "cold", "shadowRays", "shadowLimit", "aoRays", "aoLimit", "diffuseRays",
   "diffuseLimit", "reflectionSamples", "reflectionLimit", "singleReflection", "fullReflection",
-  "cacheHits", "cacheUpdates", "cacheMisses", "cacheCells", "reflectionBypasses"] as const;
+  "cacheHits", "cacheUpdates", "cacheMisses", "cacheCells", "reflectionBypasses", "budgetsSpent"] as const;
 const fields = [...reflections, ...samples] as const;
 type Field = typeof fields[number];
 
 /** Scheduled samples before the hemisphere test. For actual first-segment
- * queries, use ReflectionCounters. Limits include eligible receivers only. */
+ * queries, use ReflectionCounters. Limits include eligible receivers only.
+ * budgetsSpent: invocations, mostly pixels, whose rays met more surfaces with
+ * holes than they may test (materials/alpha.ts). The picture is wrong there. */
 export type SamplingCounters = Record<typeof samples[number], number>;
 /** The original hit counts describe the first segment per specular sample.
  * pathQueries includes every hardware traversal on specular paths, including

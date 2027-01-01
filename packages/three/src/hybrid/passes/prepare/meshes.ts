@@ -7,7 +7,7 @@ import { BatchedObjects, isBatched } from "../../scene/batched.ts";
 import { contentOf } from "../../scene/geometry-content.ts";
 import { type OpaquePlan, OpaquePlans } from "../../scene/opaque-plan.ts";
 import { setOutlinesApart } from "../../scene/outlines.ts";
-import { facesOf, type PositionGroup, PositionGroups, sectionPacket, type Surface, transmits } from "../../scene/sections.ts";
+import { facesOf, type PositionGroup, PositionGroups, receivesOnly, sectionPacket, type Surface, transmits } from "../../scene/sections.ts";
 import type { DrawRange } from "../../scene/triangles.ts";
 import { problem } from "../../tables/diagnostics.ts";
 import { traits } from "../../tables/materials/programs.ts";
@@ -184,8 +184,12 @@ export class SceneMeshes {
     /** What the camera draws. */
     const drawn = batched?.source ?? o;
     if (!selection.select(view, o, effect, batch, split, shadowOnly, batched)) return;
+    if (selection.lit.length) {
+      this.addReceivers(view, o, selection.lit, !split && !selection.parts.length, batched);
+      if (!selection.parts.length) return;
+    }
     const { parts, pose, animated, colorMorph, glass, layers, tinted, opaque, masked, decals, triangles } = selection;
-    if (opaque && !shadowOnly) camera.receive(drawn, parts, !split);
+    if (!preview && opaque && !shadowOnly) camera.receive(drawn, parts, !split);
     const still = this.still(o);
     let mask = this.maskOf(o, still);
     // On a layer the camera does not draw: a shadow, or all that rays meet of something drawn from other meshes.
@@ -223,7 +227,7 @@ export class SceneMeshes {
     }
     const draw: Drawn = { o, record, owner, geometry: source, content: contentOf(source), mask, asks: 0, faces: 0, parts, sections,
       triangles, deformed: undefined, batch, batched, shadowOnly, solid: false };
-    if (!preview && parts[0].vertex && !this.deform(view, draw, track)) return;
+    if (!preview && parts[0].vertex && !this.deform(view, draw, track, !split, !shadowOnly && !batch && !effect)) return;
     const { geometry, deformed } = draw;
     // The vertices of `threeRTMorph` move in the drawing pipeline, and the G-buffer tells how far.
     if (!preview && !shadowOnly && motion && !this.morphs) this.morphs = parts.some(p => !!p.material.userData?.threeRTMorph);
@@ -282,11 +286,47 @@ export class SceneMeshes {
     }
   }
 
-  /** Puts the vertices of a mesh in their places on the GPU. False: it has data that a program cannot have. */
-  private deform({ stats, inspector }: View, draw: Drawn, track: boolean) {
-    const { o, parts, sections, owner, geometry } = draw, { instanceMorph, pose, colorMorph } = this.selection;
+  /** Surfaces with the light of the rays that no ray meets. `alone`: the mesh has no others. */
+  private addReceivers(view: View, o: THREE.Mesh, parts: Part[], alone: boolean, batched?: BatchedObjects) {
+    if (view.preview) return;
+    const { camera, input: { motion, materialGuides, traceReflections } } = this, { stats } = view;
+    stats.receiverMeshes = stats.receiverMeshes! + 1;
+    camera.receive(batched?.source ?? o, parts, alone);
+    for (const { material, program, diagnostic } of parts) {
+      const updates = program?.result?.cameraUpdates;
+      if (materialGuides && !updates && supportsAlbedo(material, o)) camera.albedoSurfaces.add(material);
+      if (!traceReflections) continue;
+      let input = reflectionInput(material, view.sky, o);
+      if (input === "surface" && updates) input = "fallback";
+      if (diagnostic) diagnostic.reflectionInput = input;
+      if (input !== "surface") continue;
+      stats.reflectionGuide = true;
+      camera.reflectionSurfaces.add(material);
+    }
+    if (!motion) return;
+    if (batched) {
+      batched.ranges();
+      batched.place(parts[0], false, false);
+    }
+    // Beside other parts of the mesh, its copies can't have the record of the mesh.
+    this.visible.push({ o, record: this.placing.record(o), owner: alone ? o : { id: o.id }, geometry: o.geometry, content: contentOf(o.geometry),
+      mask: 0, asks: 0, parts, triangles: 0, batched });
+  }
+
+  /** Puts the vertices of a mesh in their places on the GPU. False: it has data that a program cannot have, or only the
+   * camera draws it. `whole`: the draw is not one of several of its mesh. `shown`: the camera has it as a mesh. */
+  private deform(view: View, draw: Drawn, track: boolean, whole: boolean, shown: boolean) {
+    const { stats, inspector } = view, { o, parts, sections, owner, geometry } = draw, { instanceMorph, pose, colorMorph } = this.selection;
     const first = parts[0].traced as Surface;
     const deformed = draw.deformed = this.input.deformations.add(o, geometry, first, parts[0].vertex!, false, sections, owner, pose, track, parts);
+    if (!deformed && shown && parts.every(p => receivesOnly(o, p.material))) {
+      for (const part of parts) {
+        part.vertex = undefined;
+        if (part.diagnostic) inspector!.receive(part.diagnostic, "position-data");
+      }
+      this.addReceivers(view, o, parts, whole && !this.selection.lit.length);
+      return false;
+    }
     if (!deformed) {
       stats.skippedMeshes++;
       this.camera.refuse(o, parts[0].material);

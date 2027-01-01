@@ -36,13 +36,14 @@ type BuildOptions = {
   fsr: boolean;
   oidn: boolean;
   v8: boolean;
+  gpuFaultTest: boolean;
 };
 function parseArgs(argv: string[]) {
   let renderer: "path" | "webgpu" | "hybrid" = "path";
   let debug = false;
   let jsOnly = false;
   let project: string | undefined;
-  const opts: BuildOptions = { defaults: {}, fsr: false, dlss: false, oidn: false, v8: false };
+  const opts: BuildOptions = { defaults: {}, fsr: false, dlss: false, oidn: false, v8: false, gpuFaultTest: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const flag = a.slice(2).split("=")[0];
@@ -95,12 +96,14 @@ function parseArgs(argv: string[]) {
       else opts.oidn = true;
     } else if (a === "--v8") {
       opts.v8 = true;
+    } else if (a === "--gpu-fault-test") {
+      opts.gpuFaultTest = true;
     } else if (a === "--debug") {
       debug = true;
     } else if (a === "--js-only") {
       jsOnly = true;
     } else if (a === "-h" || a === "--help") {
-      console.log("Usage: node tools/build.ts --renderer <path|webgpu|hybrid> [--entry app.ts|index.html] [--html index.html] [--bundler auto|vite|esbuild] [--analyze] [--analyze-frame N | --analyze-frames N] [--assets dir] [--out dir] [--quality low|medium|high|ultra] [--upscaler auto|off|temporal|fsr|dlss|metalfx] [--denoiser auto|off|spatial|temporal|oidn|dlss-rr|metalfx-denoised] [--effects reflections|marked|world] [--ray-sampling sobol|adaptive] [--reflection-samples 0..64] [--diffuse-bounces 1..4] [--shadow-lights 1..11] [--bounces 1..4] [--transparent-layers 1..16] [--transmission-crossings 1..16] [--reflection-mode hardware|screen-first|hit-reuse] [--render-scale value] [--target-fps N] [--max-render-pixels N] [--ray-scale 0.5|1] [--shadow-ray-scale 0.5|1] [--diffuse-ray-scale 0.5|1] [--reflection-ray-scale 0.5|1] [--with-dlss] [--with-fsr] [--with-oidn] [--debug] [--js-only]");
+      console.log("Usage: node tools/build.ts --renderer <path|webgpu|hybrid> [--entry app.ts|index.html] [--html index.html] [--bundler auto|vite|esbuild] [--analyze] [--analyze-frame N | --analyze-frames N] [--assets dir] [--out dir] [--quality low|medium|high|ultra] [--upscaler auto|off|temporal|fsr|dlss|metalfx] [--denoiser auto|off|spatial|temporal|oidn|dlss-rr|metalfx-denoised] [--effects reflections|marked|world] [--ray-sampling sobol|adaptive] [--reflection-samples 0..64] [--diffuse-bounces 1..4] [--shadow-lights 1..11] [--bounces 1..4] [--transparent-layers 1..16] [--transmission-crossings 1..16] [--reflection-mode hardware|screen-first|hit-reuse] [--render-scale value] [--target-fps N] [--max-render-pixels N] [--ray-scale 0.5|1] [--shadow-ray-scale 0.5|1] [--diffuse-ray-scale 0.5|1] [--reflection-ray-scale 0.5|1] [--with-dlss] [--with-fsr] [--with-oidn] [--gpu-fault-test] [--debug] [--js-only]");
       console.log("--bundler auto|vite|esbuild runs project Vite config and plugins for declared Vite projects by default. Select esbuild to bypass them.");
       process.exit(0);
     } else {
@@ -268,6 +271,7 @@ async function buildWebGpu(renderer: "webgpu" | "hybrid", debug: boolean, jsOnly
   if (opts.fsr && (!windows || process.arch !== "x64" || !process.env.FSR_SDK || !process.env.VULKAN_SDK))
     throw new Error("--with-fsr requires Windows x64, FSR_SDK (2.4) and VULKAN_SDK");
   if (opts.dlss && (!process.env.DLSS_SDK || !process.env.VULKAN_SDK)) throw new Error("--with-dlss requires DLSS_SDK and VULKAN_SDK");
+  if (opts.gpuFaultTest && process.platform !== "darwin") throw new Error("--gpu-fault-test pretends failures of Metal and requires macOS");
   if (opts.oidn && !process.env.OIDN_DIR) throw new Error("--with-oidn requires OIDN_DIR");
   const env = windows && !opts.v8 ? windowsJsc(root, out) : process.env;
   const cargoArgs = ["build", "--locked"];
@@ -276,6 +280,7 @@ async function buildWebGpu(renderer: "webgpu" | "hybrid", debug: boolean, jsOnly
     if (opts.v8) cargoArgs.push("--no-default-features");
     cargoArgs.push("--features", [
       "hybrid", "audio", "net", opts.fsr && "fsr", opts.dlss && "dlss", opts.oidn && "oidn", opts.v8 && "v8",
+      opts.gpuFaultTest && "gpu-fault-test",
     ].filter(Boolean).join(","));
   } else {
     cargoArgs.push("--workspace");

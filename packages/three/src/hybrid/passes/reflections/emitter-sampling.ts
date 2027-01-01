@@ -258,7 +258,7 @@ fn reflectionCones(origin: vec3f, n: vec3f, v: vec3f, alpha: f32, count: u32, sh
   let axis = reflect(-v, n);
   let width = alpha * alpha;
   let offset = emitterOffset();
-  let candidates = select(params.emitterCount, ${emitterCapacity}u, params.ranksEmitters != 0u);
+  let candidates = select(min(params.emitterCount, ${emitterCapacity}u), ${emitterCapacity}u, params.ranksEmitters != 0u);
   for (var i = 0u; i < candidates; i++) {
     let emitter = loadEmitter(offset, i);
     if (emitter.power <= 0.0) { continue; }

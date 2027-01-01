@@ -345,7 +345,7 @@ pub(crate) fn build_acceleration_structures(
             },
         };
         let instances = mem::take(&mut package.instances);
-        // What the empty slots name, and where they stand: the first instance the TLAS is given, before any slot of
+        // What the empty slots name, and beside what they stand: the first instance the TLAS is given, before any slot of
         // this build is written (an empty slot ahead of it in the list is written with it too).
         let had_null = slots.null.is_some();
         if !had_null {
@@ -354,20 +354,22 @@ pub(crate) fn build_acceleration_structures(
                 slots.null_at = [first.transform[3], first.transform[7], first.transform[11]];
             }
         }
-        // An empty slot: the null BLAS at a point (its size times EMPTY_SCALE), mask 0: never hit, and an instance as
-        // any other to the structure's build. (Not a zero transform: among instances without extent Metal's
-        // structure lost a scene's only wall to every ray, and a ray from the world origin its hits.)
+        // Empty slot `k`: the null BLAS at a point (its size times EMPTY_SCALE) in a place of its own, mask 0: never
+        // hit, and an instance as any other to the structure's build. (Not a zero transform: among instances without
+        // extent Metal's structure lost a scene's only wall to every ray, and a ray from the world origin its hits.)
         const EMPTY_SCALE: f32 = 1.0e-6;
-        let empty = |null: &Arc<Blas>, at: [f32; 3]| hal::TlasInstance {
-            transform: [
-                EMPTY_SCALE, 0.0, 0.0, at[0], 0.0, EMPTY_SCALE, 0.0, at[1], 0.0, 0.0, EMPTY_SCALE,
-                at[2],
-            ],
-            custom_data: 0,
-            mask: 0,
-            flags: wgt::AccelerationStructureInstanceFlags::empty(),
-            blas_address: null.handle,
-            pipeline_intersection_data_offset: 0,
+        let empty = |null: &Arc<Blas>, corner: [f32; 3], k: usize| {
+            let at = super::empty_slots::place(corner, k);
+            hal::TlasInstance {
+                transform: [
+                    EMPTY_SCALE, 0.0, 0.0, at[0], 0.0, EMPTY_SCALE, 0.0, at[1], 0.0, 0.0, EMPTY_SCALE, at[2],
+                ],
+                custom_data: 0,
+                mask: 0,
+                flags: wgt::AccelerationStructureInstanceFlags::empty(),
+                blas_address: null.handle,
+                pipeline_intersection_data_offset: 0,
+            }
         };
         // (the staging bytes written since `at` are slot `k`'s: one copy a run of adjacent slots)
         fn put(copies: &mut Vec<hal::BufferCopy>, staging: &[u8], at: usize, k: usize) {
@@ -505,7 +507,7 @@ pub(crate) fn build_acceleration_structures(
                 (None, Some(null)) => state
                     .device
                     .raw()
-                    .tlas_instance_to_bytes(empty(null, slots.null_at), &mut instance_buffer_staging_source),
+                    .tlas_instance_to_bytes(empty(null, slots.null_at, k), &mut instance_buffer_staging_source),
                 // (an empty slot with no BLAS yet: nothing names it, and the build takes no instance)
                 (None, None) => {
                     let size = state.device.alignments.raw_tlas_instance_size as usize;
@@ -538,7 +540,7 @@ pub(crate) fn build_acceleration_structures(
                     if !written[k] && slots.blas[k].is_none() {
                         let at = instance_buffer_staging_source.len();
                         state.device.raw().tlas_instance_to_bytes(
-                            empty(&null, slots.null_at),
+                            empty(&null, slots.null_at, k),
                             &mut instance_buffer_staging_source,
                         );
                         put(&mut copies, &instance_buffer_staging_source, at, k);

@@ -35,8 +35,9 @@ export class VisibilityPipelines<View = unknown> {
   private program(effects: EffectShader[], view?: View): Program<View> {
     const ready = [this.active?.program, this.next?.result, ...this.recent.values()];
     const shaders = new Map<string, Shader>(), batch: Record<string, Kernel> = {};
+    const tiled = "rayTiles" in this.device;
     for (const { label, code, passes } of effects) {
-      const shader = ready.map(program => program?.shaders.get(code)).find(Boolean) ?? new Shader("ThreeRT " + label, code);
+      const shader = ready.map(program => program?.shaders.get(code)).find(Boolean) ?? new Shader("ThreeRT " + label, code, tiled);
       shaders.set(code, shader);
       for (const name in passes) batch[name] = shader.kernel(name, "ThreeRT " + passes[name]);
     }

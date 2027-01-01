@@ -14,7 +14,7 @@ impl ShaderSpec {
                 label: self.label.as_deref(),
                 source: wgpu::ShaderSource::Wgsl(code.into()),
             });
-            ShaderRes { module }
+            ShaderRes { module, rays: code.contains("ray_query") }
         };
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader = create(&self.code);

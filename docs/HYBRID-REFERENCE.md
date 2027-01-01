@@ -19,6 +19,9 @@ What `renderer.getHybridStats()`, `pass.stats` and the compatibility report say.
 | `shadow-layers` | More distinct combinations of shadow-camera layers than the pass supports. |
 | `pipeline-compiling` | No compatible pipeline is ready yet. The view is traced once it is. |
 | `pipeline-error` | Compilation failed. Call `compileAsync` to try again. |
+| `gpu-interrupted` | The GPU did not finish a traced frame in time. Tracing starts again, with a new ray scene, after six seconds without another failure. |
+| `gpu-unstable` | That happened three times, or the device is lost. Tracing stays off until the program is started again. |
+| `gpu-hung-before` | On a Mac, the last run of this program ended while its first traced frames, or the first ones with a new shader, were still being checked. This run draws without rays from the start, see [HYBRID.md](../webgpu/HYBRID.md). |
 
 ## Other reasons
 

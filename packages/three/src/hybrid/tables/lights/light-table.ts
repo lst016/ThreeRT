@@ -4,6 +4,9 @@ import { f32, struct, u32, vec3f, type View } from "../../graph/struct.ts";
 import { Light } from "../../shared/light.ts";
 
 export const rowSize = 64;
+/** So many lights of a list count, and so many hemisphere lights. A shader never believes a larger number in the table:
+ * it would keep the GPU busy for as long as it says. */
+export const maxLights = 4096, maxSkies = 64;
 
 /** The head of a list. */
 export const LightList = struct("LightList", {
@@ -44,7 +47,7 @@ ${lightTableWGSL("lightRows")}
 // The ambient and hemisphere lights on an open surface.
 fn ambientIrradiance(n: vec3f, list: LightList) -> vec3f {
   var light = list.ambient;
-  for (var i = 1u; i <= list.skies; i++) {
+  for (var i = 1u; i <= min(list.skies, ${maxSkies}u); i++) {
     let hemisphere = skyLight(list.first - i);
     light += mix(hemisphere.ground, hemisphere.sky, 0.5 + 0.5 * dot(n, hemisphere.direction));
   }
@@ -54,7 +57,7 @@ fn ambientIrradiance(n: vec3f, list: LightList) -> vec3f {
 // irradiance, and since r188 it also lights gloss.
 fn ambientRadiance(d: vec3f, list: LightList) -> vec3f {
   var light = list.ambient;
-  for (var i = 1u; i <= list.skies; i++) {
+  for (var i = 1u; i <= min(list.skies, ${maxSkies}u); i++) {
     let hemisphere = skyLight(list.first - i);
     light += select(hemisphere.ground, hemisphere.sky, dot(d, hemisphere.direction) > 0.0);
   }

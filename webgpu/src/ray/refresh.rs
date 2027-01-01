@@ -8,6 +8,45 @@ pub(super) const UPDATES: u32 = 16;
 /// The triangles of a skin stay beside each other in any pose, and a figure's build takes an Adreno 740 5 ms.
 pub(super) const POSES: u32 = 8 * UPDATES;
 
+/// Which builds the GPU has finished. Where a stopped command buffer does not take the device with it, an update of what it
+/// was building would start from anything. So a tree is updated only once the build before is known to have ended well.
+#[derive(Debug)]
+pub(super) struct Finished {
+    last: u64,
+    confirmed: u64,
+    /// The last build that was recorded when a failure came to light. What failed, and what was withheld after it, is up to here.
+    void: u64,
+}
+
+impl Finished {
+    pub(super) const fn new() -> Self {
+        Self { last: 0, confirmed: 0, void: 0 }
+    }
+
+    /// The number of the build that is about to be recorded
+    pub(super) fn begin(&mut self) -> u64 {
+        self.last += 1;
+        self.last
+    }
+
+    pub(super) fn last(&self) -> u64 {
+        self.last
+    }
+
+    /// Everything up to this build has left the GPU, and nothing has failed that was not known when it was recorded.
+    pub(super) fn confirm(&mut self, build: u64) {
+        self.confirmed = self.confirmed.max(build);
+    }
+
+    pub(super) fn failed(&mut self) {
+        self.void = self.last;
+    }
+
+    pub(super) fn has(&self, build: u64) -> bool {
+        build > self.void && build <= self.confirmed
+    }
+}
+
 /// Which trees to build although an update would do. Each comes with its updates since its last build, the
 /// one of this frame included (none if it is built anyway), how many it may have, and its triangles. Meshes
 /// that were made together are due together, so the oldest go first and a frame takes its share of them, or one
@@ -32,6 +71,25 @@ pub(super) fn due(trees: &[(u32, u32, u64)]) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tree_is_updated_only_after_a_build_that_ended_well() {
+        let mut builds = Finished::new();
+        assert!(!builds.has(0), "never built");
+        let first = builds.begin();
+        assert!(!builds.has(first), "still on the GPU");
+        builds.confirm(first);
+        assert!(builds.has(first));
+        // The second one fails, and the third is recorded before anybody knows.
+        let (second, third) = (builds.begin(), builds.begin());
+        assert!(builds.has(first) && !builds.has(second));
+        builds.failed();
+        assert!(!builds.has(first), "an update may have gone wrong since");
+        // A later one that ends well says nothing about them.
+        let fourth = builds.begin();
+        builds.confirm(fourth);
+        assert!(builds.has(fourth) && !builds.has(second) && !builds.has(third));
+    }
 
     /// The trees built in each frame, for meshes that all move in every frame.
     fn play(triangles: &[u64], frames: usize) -> Vec<Vec<usize>> {

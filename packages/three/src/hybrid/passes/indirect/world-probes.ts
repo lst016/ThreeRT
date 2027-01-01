@@ -84,7 +84,7 @@ export class WorldProbes {
   record(view: ViewRecording, resources: Resources & { worldTable: Handle<GPUBuffer> }, visit: (kernel: Kernel) => void) {
     const { graph, scene } = view, kernels: Partial<Record<WorldPass, Kernel>> = view.batch as object;
     const { plan } = this, { name, capacity, maxTraces, guided } = plan, { cells, headBytes } = sizesOf(plan), { worldTable } = resources;
-    this.indirect ??= this.device.createBuffer({ size: 32, usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST });
+    this.indirect ??= this.device.createBuffer({ size: 32, usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     // The groups of rays where some directions matter more, and after it those of all directions.
     const counts = graph.import("world probe rays", this.indirect);
     if (this.world === scene) graph.addClear(worldTable, 0, headBytes);

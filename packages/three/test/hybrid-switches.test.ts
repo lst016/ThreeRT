@@ -52,6 +52,11 @@ function host(options: HybridOptions, settings: Settings, loop: (() => void) | n
     return texture;
   };
   const encoder = {
+    beginRenderPass({ label = "raster", colorAttachments }: GPURenderPassDescriptor) {
+      const pass = this.beginComputePass({ label });
+      for (const target of colorAttachments) write((target!.view as unknown as { texture: Resource }).texture, label);
+      return { ...pass, draw: (corners: number) => pass.dispatchWorkgroups(corners) };
+    },
     beginComputePass({ label } = { label: "resize" }) {
       let program: { name: string; bindings: Map<number, string>; layout: GPUBindGroupLayoutEntry[] }, entries: any[];
       const run = (threads: string) => {

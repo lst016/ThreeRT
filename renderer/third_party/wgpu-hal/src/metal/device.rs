@@ -1,5 +1,6 @@
 use alloc::{borrow::ToOwned as _, string::String, sync::Arc, vec::Vec};
 use core::{mem::align_of, ptr::NonNull, sync::atomic};
+use std::time::Instant;
 
 use bytemuck::TransparentWrapper;
 use objc2::{
@@ -23,7 +24,9 @@ use objc2_metal::{
 };
 use wgpu_sync::{Condvar, CondvarMutex};
 
-use super::{adapter::MAX_BUFFERS, conv, AttachmentInfo, PassthroughShader, ShaderModuleSource};
+use super::{
+    adapter::MAX_BUFFERS, conv, gate, AttachmentInfo, PassthroughShader, ShaderModuleSource,
+};
 use crate::{auxil::map_naga_stage, DropCallback, DropGuard, TlasInstance};
 
 type DeviceResult<T> = Result<T, crate::DeviceError>;
@@ -300,6 +303,8 @@ impl super::Device {
                 .map_err(|e| crate::PipelineError::Linkage(stage_bit, format!("MSL: {e:?}")))?;
                 let source = cull_triangles(source);
 
+                let source = super::inline::calls(source, stage.entry_point);
+
                 log::debug!(
                     "Naga generated shader for entry point '{ep}' and stage {naga_stage:?}\n{source}",
                     ep = stage.entry_point,
@@ -498,7 +503,26 @@ impl super::Device {
             counters,
             limits: limits.clone(),
             icb,
+            health: Arc::default(),
         }
+    }
+
+    /// The failures of this device's command buffers so far. ThreeRT patch.
+    pub fn gpu_faults(&self) -> super::GpuFaults {
+        self.health.faults()
+    }
+
+    /// As [`Self::gpu_faults`], once every command buffer submitted so far has reported. A fence only says that the last
+    /// one of a submission has: Metal can call the handlers of those before it later, on another thread.
+    pub fn settled_gpu_faults(&self) -> super::GpuFaults {
+        let _ = self.health.drain();
+        self.health.faults()
+    }
+
+    /// How long the compute passes with a label that built or traced acceleration structures were on the GPU, since the
+    /// last call. Each is a command buffer of its own. Those that failed are left out. ThreeRT patch.
+    pub fn take_pass_times(&self) -> Vec<(alloc::string::String, core::time::Duration)> {
+        self.health.take_times()
     }
 
     pub unsafe fn buffer_from_raw(raw: Retained<ProtocolObject<dyn MTLBuffer>>) -> super::Buffer {
@@ -983,12 +1007,16 @@ impl crate::Device for super::Device {
             label: None,
             raw_cmd_buf: None,
             continued: false,
+            slot: None,
             state: super::CommandState::default(),
             temp: super::Temp::default(),
             counters: Arc::clone(&self.counters),
             deferred_multi_draws: Vec::new(),
             deferred_multi_draw_resources: Vec::new(),
             icb: self.icb.clone(),
+            health: Arc::clone(&self.health),
+            acceleration_structure_fence: None,
+            note: gate::Note::default(),
         })
     }
 
@@ -2241,6 +2269,8 @@ impl crate::Device for super::Device {
         Ok(super::Fence {
             sync: Arc::new((CondvarMutex::new(0), Condvar::new())),
             shared_event,
+            submitted: crate::AtomicFenceValue::new(0),
+            health: Arc::clone(&self.health),
         })
     }
 
@@ -2249,7 +2279,7 @@ impl crate::Device for super::Device {
     }
 
     unsafe fn get_fence_value(&self, fence: &super::Fence) -> DeviceResult<crate::FenceValue> {
-        Ok(fence.get_latest())
+        fence.latest()
     }
     unsafe fn wait(
         &self,
@@ -2257,23 +2287,34 @@ impl crate::Device for super::Device {
         wait_value: crate::FenceValue,
         timeout: Option<core::time::Duration>,
     ) -> DeviceResult<bool> {
-        let (ref mutex, ref condvar) = *fence.sync;
-        let mut lock = mutex.lock();
-
-        if wait_value <= *lock {
-            return Ok(true);
-        }
-
-        if let Some(timeout) = timeout {
-            let result = condvar.wait_while_for(&mut lock, |value| *value < wait_value, timeout);
-            if result.timed_out() {
-                return Ok(*lock >= wait_value);
+        let start = Instant::now();
+        let mut stall = super::fault::Stall::new(&fence.health);
+        loop {
+            // Also ends a wait for work that a lost device never commits.
+            if fence.latest()? >= wait_value {
+                return Ok(true);
             }
-        } else {
-            condvar.wait_while(&mut lock, |value| *value < wait_value);
+            if fence.health.is_lost() {
+                return Err(crate::DeviceError::Lost);
+            }
+            let slice = match timeout {
+                Some(timeout) => {
+                    let left = timeout.saturating_sub(start.elapsed());
+                    if left.is_zero() {
+                        return Ok(false);
+                    }
+                    left.min(super::fault::WAIT_SLICE)
+                }
+                None => super::fault::WAIT_SLICE,
+            };
+            let began = Instant::now();
+            {
+                let (ref mutex, ref condvar) = *fence.sync;
+                let mut lock = mutex.lock();
+                condvar.wait_while_for(&mut lock, |value| *value < wait_value, slice);
+            }
+            stall.waited(&fence.health, began.elapsed());
         }
-
-        Ok(true)
     }
 
     unsafe fn start_graphics_debugger_capture(&self) -> bool {

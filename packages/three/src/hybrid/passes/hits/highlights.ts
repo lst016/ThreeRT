@@ -3,7 +3,7 @@ import {
   clearcoatNormalView, clearcoatRoughness, normalView, positionViewDirection,
   renderGroup, roughness, uniform, vec3, wgslFn,
 } from "three/tsl";
-import { LoopedLights, localSource, loops, type LightLoop, type Solid, type TracedShadow } from "../camera/light-loop.ts";
+import { LoopedLights, localSource, loops, RayShadowedLights, type LightLoop, type RayShadow, type Solid, type TracedShadow } from "../camera/light-loop.ts";
 import { sourceRadius } from "../../tables/lights/lights.ts";
 import type { Builder } from "../../../three-compat.ts";
 
@@ -57,7 +57,7 @@ const diskWeight = wgslFn(diskWGSL) as unknown as
 
 // Nodes with equal hashes are shared. A light list must not stand in for
 // the standard one it replaces.
-class DiskLights extends T.LightsNode {
+class DiskLights extends RayShadowedLights {
   fallback = 0;
 
   override getHash(builder: T.NodeBuilder) {
@@ -73,7 +73,7 @@ class DiskLights extends T.LightsNode {
 
     const light = node.light;
     const radius = uniform(0).setGroup(renderGroup).onRenderUpdate(() => sourceRadius(light, this.fallback));
-    addDisk(builder, data, node.getLightVector(builder) as T.Node<"vec3">, radius, node);
+    addDisk(builder, this.shade(builder, node, data), node.getLightVector(builder) as T.Node<"vec3">, radius, node);
   }
 }
 
@@ -104,7 +104,7 @@ function addDisk(builder: T.NodeBuilder, data: Direct, vector: T.Node<"vec3">, r
 // accumulators after all sources (including area lights) have contributed,
 // before indirect light and the layered BRDF are composed. Secondary
 // lighting and the application's light list are independent of this view.
-class HideDirectSpecular extends T.LightsNode {
+class HideDirectSpecular extends RayShadowedLights {
   override getHash(builder: T.NodeBuilder) {
     return "hidden-" + super.getHash(builder);
   }
@@ -136,11 +136,13 @@ export type DirectHighlights = {
   /** Point and spot lights in one loop instead of a copy of the BRDF for each. */
   loop?: { of(list: T.LightsNode): LightLoop; shadow: TracedShadow; solid?: Solid };
   filter?: { filterMaterial(material: T.Material): void };
+  /** Absent if every shadow has a map beside it. */
+  rayShadow?: RayShadow;
 };
 
 // Resolve the light graph of one material as its lighting starts. The light
 // list stays shared with the other materials and cameras.
-export function directLights(builder: Builder, lights: T.LightsNode, { radius, visible, loop, filter }: DirectHighlights) {
+export function directLights(builder: Builder, lights: T.LightsNode, { radius, visible, loop, filter, rayShadow }: DirectHighlights) {
   const m = builder.material as T.MeshPhysicalNodeMaterial & T.MeshPhysicalMaterial;
   const model = builder.context.lightingModel;
   if (filter && model) {
@@ -152,24 +154,37 @@ export function directLights(builder: Builder, lights: T.LightsNode, { radius, v
       start.call(this, b);
     };
   }
-  if (!m.isMeshStandardMaterial || m.lightsNode || lights.constructor !== T.LightsNode) return lights;
+  if (lights.constructor !== T.LightsNode) return lights;
+  const list = lights.getLights();
+  const plain = () => {
+    if (!rayShadow) return lights;
+    const shaded = new RayShadowedLights();
+    shaded.rayShadow = rayShadow;
+    return shaded.setLights(list);
+  };
+  if (!m.isMeshStandardMaterial || m.lightsNode) return plain();
   const proto = m.isMeshPhysicalMaterial ? T.MeshPhysicalNodeMaterial.prototype : T.MeshStandardNodeMaterial.prototype;
   if (m.isNodeMaterial && (m.setupLighting !== proto.setupLighting || m.setupLightingModel !== proto.setupLightingModel))
-    return lights;
-  const list = lights.getLights();
-  if (!visible) return new HideDirectSpecular().setLights(list);
+    return plain();
+  if (!visible) {
+    const hidden = new HideDirectSpecular();
+    hidden.rayShadow = rayShadow;
+    return hidden.setLights(list);
+  }
   if (loop && model?.constructor === T.PhysicalLightingModel && list.some(loops)) {
     const { anisotropy, retroreflection } = model as T.PhysicalLightingModel;
     const looped = new LoopedLights(), disk = radius !== undefined && !anisotropy && !retroreflection;
     looped.loop = loop.of(lights);
     looped.shadow = loop.shadow;
     looped.solid = loop.solid;
+    looped.rayShadow = rayShadow;
     looped.kind = disk ? "disk" : "";
     looped.add = (b, data, vector, size) => disk ? addDisk(b, data, vector, size, NO_LIGHT) : addPoint(b, data);
     return looped.setLights(list.filter(light => !loops(light)));
   }
-  if (radius === undefined || !list.some(localSource)) return lights;
+  if (radius === undefined || !list.some(localSource)) return plain();
   const local = new DiskLights();
   local.fallback = radius;
+  local.rayShadow = rayShadow;
   return local.setLights(list);
 }

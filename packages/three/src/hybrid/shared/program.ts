@@ -3,6 +3,8 @@ import type { RayProbe } from "./counters.ts";
 import type { ShadowTint } from "../passes/hits/alpha.ts";
 import type { RayGrid, RaySampling } from "../settings/options.ts";
 import type { Kernel } from "../graph/shader.ts";
+/** How many frames a screen probe spreads its directions over. */
+export type ProbeTurns = 1 | 2 | 4;
 import type { Denoiser, SignalPlan } from "./signals.ts";
 
 /** The switch of every feature (feature.ts). Its class decides it. */
@@ -49,7 +51,7 @@ export interface VisibilityVariant extends FeatureSwitches {
   origins: boolean;
   /** Vertices bring their own motion. */
   deformed: boolean;
-  /** Ambient occlusion with rays in every shadow cell. */
+  /** Ambient occlusion with rays in every cell of its grid. */
   occlusion: boolean;
   /** Those rays look for what moves through a scene whose light is known. The third channel has its share of the lamps. */
   stillOcclusion: boolean;
@@ -84,11 +86,27 @@ export interface ViewProgram extends VisibilityVariant {
   raySpread?: number;
   /** From this roughness on a surface has no rays for its reflections. */
   reflectionRoughness?: number;
+  /** Frames in which every direction of a probe has a ray once. Default one. */
+  probeTurns?: ProbeTurns;
+  /** The radiance cache renews its cells over this many times as many frames. Default one. */
+  radianceTurns?: number;
   /** The test of cut-outs and layers in the way of a ray, or nothing where all is solid. */
   coverage: string;
   /** The same test and the shading of what a ray hits, where there is indirect light. */
   paths?: (use: PathUse, queued?: boolean, solid?: boolean) => string;
   counters?: Pick<RayProbe, "sampling">;
+  /** How many surfaces with holes the rays of one invocation may test (materials/alpha.ts). */
+  candidates: number;
+}
+
+/** Whether the occlusion is on a coarser grid than the shadows. Then it stays out of their mask until the resolve. */
+export const coarseOcclusion = ({ occlusion, grid }: Pick<ViewProgram, "occlusion" | "grid">) =>
+  occlusion && grid.occlusion !== grid.shadow;
+
+/** The program for a pass whose rays have a grid of their own. */
+export function onGrid(view: ViewProgram, of: "shadow" | "occlusion" | "receivers"): ViewProgram {
+  const { grid } = view;
+  return { ...view, grid: { ...grid, dispatch: grid[of], mixed: of === "receivers" && grid.diffuse !== grid.reflection } };
 }
 
 /** The shader of one effect. Its passes have labels, by the names of their functions. */

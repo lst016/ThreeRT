@@ -17,7 +17,9 @@ pub(super) struct Throughput {
 }
 
 fn poll_gpu() -> Result<wgpu::PollStatus, wgpu::PollError> {
-    assert!(!webgpu::gpu::is_lost(), "offscreen GPU device lost");
+    if super::lost() {
+        std::process::exit(super::LOST);
+    }
     // Bound the wait for later work when the oldest draw finishes first.
     webgpu::device().poll(wgpu::PollType::Wait {
         submission_index: None,

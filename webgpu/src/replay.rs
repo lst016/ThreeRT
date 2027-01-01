@@ -487,6 +487,14 @@ fn flush_batch(
 const BATCH_FLUSH_DRAWS: u32 = 160;
 const BATCH_FLUSH_PASSES: u32 = 16;
 
+/// Submits what was recorded for this frame so far when that is a lot. The frame ends as always.
+fn make_room(batch: &mut Option<BatchEncoder>, st: &mut State, g: &Gpu, clears: &mut Vec<u32>, recycle_tx: &SyncSender<Recycled>) {
+    if gpu::is_crowded(&g.queue) {
+        flush_batch(batch, st, &g.device, clears, recycle_tx);
+        flush_inline(st, g, false);
+    }
+}
+
 fn handle_submit(
     batch: &mut Option<BatchEncoder>,
     st: &mut State,
@@ -611,6 +619,7 @@ impl Worker {
                                 flush_batch(&mut batch, &mut st, &g.device, &mut clears, &recycle_tx);
                                 packet.bury(&mut st, g.as_ref());
                             }
+                            make_room(&mut batch, &mut st, g.as_ref(), &mut clears, &recycle_tx);
                             handle_submit(
                                 &mut batch,
                                 &mut st,
@@ -628,6 +637,7 @@ impl Worker {
                                 flush_batch(&mut batch, &mut st, &g.device, &mut clears, &recycle_tx);
                                 packet.bury(&mut st, g.as_ref());
                             }
+                            make_room(&mut batch, &mut st, g.as_ref(), &mut clears, &recycle_tx);
                             handle_submit(
                                 &mut batch,
                                 &mut st,
@@ -712,6 +722,7 @@ impl Worker {
                             if let Some(picture) = picture {
                                 picture.show(&g, &mut blitter);
                             }
+                            gpu::frame_over(&g.queue);
                             if present_tx
                                 .send(PresentReply {
                                     stats: mem::take(&mut st.stats),
@@ -808,7 +819,7 @@ fn enqueue_one(st: &mut State, words: Vec<u32>) -> Result<(), Vec<u32>> {
 
 /// Whether submissions go to the worker. Upload deduplication needs immediate buffer-write feedback, and GPU
 /// timestamp queries and page error scopes are local to their owner.
-fn concurrent(st: &mut State) -> bool {
+pub(crate) fn concurrent(st: &mut State) -> bool {
     (st.threaded || crate::submit_mode() == SubmitMode::Threaded && !st.tuned)
         && st.timer.is_none()
         && st.view_scope.is_none()
@@ -899,6 +910,9 @@ pub(crate) fn submit(st: &mut State, g: &Gpu, streams: &mut Vec<Vec<u32>>) {
     if st.replay.pending() {
         flush(st);
     }
+    if gpu::is_crowded(&g.queue) {
+        flush_inline(st, g, false);
+    }
     encode(st, &g.device, streams, &mut Vec::new());
 }
 
@@ -912,6 +926,9 @@ pub(crate) fn submit_one(st: &mut State, g: &Gpu, mut words: Vec<u32>) {
     }
     if st.replay.pending() {
         flush(st);
+    }
+    if gpu::is_crowded(&g.queue) {
+        flush_inline(st, g, false);
     }
     encode(st, &g.device, std::slice::from_ref(&words), &mut Vec::new());
     if words.capacity() > 0 && words.capacity() <= 256 * 1024 {
@@ -1056,7 +1073,7 @@ pub(crate) fn present(
     st: &mut State,
     g: &Gpu,
     release: Vec<u32>,
-    picture: Picture,
+    picture: Option<Picture>,
     blitter: &mut Option<Blitter>,
     before: impl FnOnce(),
 ) {
@@ -1064,16 +1081,18 @@ pub(crate) fn present(
         wait_present(st);
     }
     before();
-    if st.replay.worker.is_none() {
-        flush_inline(st, g, true);
-        picture.show(g, blitter);
-        return;
-    }
-    if let Err(picture) = enqueue_present(st, release, Some(picture)) {
+    gpu::expect_frame(&g.queue);
+    let left = if st.replay.worker.is_none() {
+        Err(picture)
+    } else {
+        enqueue_present(st, release, picture)
+    };
+    if let Err(picture) = left {
         flush_inline(st, g, true);
         if let Some(picture) = picture {
             picture.show(g, blitter);
         }
+        gpu::frame_over(&g.queue);
     }
 }
 

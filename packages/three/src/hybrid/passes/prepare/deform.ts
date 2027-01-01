@@ -9,7 +9,8 @@ import { isBatched, ObjectCopies, type ObjectLayout } from "../../scene/batched.
 import { drawInstances, stored } from "../../scene/attributes.ts";
 import { MeshPose, poseWords, skinningWGSL } from "../../scene/pose.ts";
 import { DeformationInputs } from "./deform-inputs.ts";
-import { Fn, batchIndirectIndex, floatBitsToUint, instanceIndex, modelWorldMatrix, positionLocal, storage, uniform as nodeUniform, varying,
+import { checkWGSL, LOST, ShapeChecks, tellStacked, type CheckPlace, type ShapeIssue } from "../../scene/shape-check.ts";
+import { Fn, batchIndirectIndex, floatBitsToUint, instanceIndex, modelWorldMatrix, positionLocal, select, storage, uintBitsToFloat, uniform as nodeUniform, varying,
   vec3, vec4, vertexIndex } from "three/tsl";
 import { compileNodeMaterial, withPositionVaryings } from "../../../tsl.ts";
 import { sourceGraph } from "../../shared/source.ts";
@@ -112,9 +113,8 @@ fn packed(v: vec3f) -> u32 {
 `;
 /** What the material's own program reads. */
 const motion = (slots:number) => struct("Motion", { params: array(vec4f,slots), clock: f32 });
-/** Vertices of one copy, and those that the buffers have room for. The objects of a batch have `count` together. What is
- *  worked out are the vertices from `first` up to `end`. */
-const Dimensions = struct("Dimensions", { count: u32, copies: u32, capacity: u32, first: u32, end: u32 });
+/** Vertices of one copy, those that the buffers have room for, the vertex range, and where the mesh is among the checks. */
+const Dimensions = struct("Dimensions", { count: u32, copies: u32, capacity: u32, first: u32, end: u32, check: u32 });
 /** Bits of a number that make a finite one if they are read as a float. */
 const TAG = 0x40000000;
 /** The object of a batch that a vertex is of: the last one that begins there or before (`ObjectLayout.blocks`). */
@@ -130,7 +130,7 @@ fn objectOf(vertex: u32) -> u32 {
   return low;
 }
 `;
-const inputs = (slots:number) => /* wgsl */ `
+const inputs = (slots:number, checked:boolean) => /* wgsl */ `
 ${packNormal}
 struct Source { posU: vec4f, normalV: vec4f }
 struct VertIn { p: vec3f, n: vec3f, uv: vec2f, time: f32, id: u32, restP: vec3f, restN: vec3f, displacementAxis: vec3f, copy: u32 }
@@ -138,14 +138,15 @@ ${motion(slots).wgsl}${Dimensions.wgsl}@group(0) var<storage,read> source: array
 @group(0) var<storage,read_write> result: array<f32>;
 @group(0) var<uniform> motion: Motion;
 @group(0) var<uniform> shape: Dimensions;
-`;
+${checked ? checkWGSL : ""}`;
 type VertexLayout = ReturnType<typeof vertexLayout>;
-function positionShader(v: Vertex, layoutInfo: VertexLayout) {
+type Checked = Deformed & { place: CheckPlace };
+function positionShader(v: Vertex, layoutInfo: VertexLayout, checked: boolean) {
   const {restP,restN,extras,placed,objects,width,targets,morphP,morphN,skin,words,relative,baseColor,morphC,alpha,tint,streams,normals} = layoutInfo;
   const resources = streams.map(declareStream).join("") + (v.resources?.map(({ name, space, type }) =>
     `@group(0) var${space ? `<${space}>` : ""} ${name}: ${type};\n`).join("") ?? "") +
     (v.normal ? "var<private> normalOut: vec3f;\n" : "");
-  const input = inputs(layoutInfo.slots);
+  const input = inputs(layoutInfo.slots, checked);
   const layout = extras.length ? input.replace("normalV: vec4f", "normalV: vec4f, extra: array<vec4f,"+extras.length+">") : input;
   const placement = layoutInfo.placement ? /* wgsl */ `
 struct Placement { matrix: mat4x4f, ${width ? "extra: array<vec4f,"+width+">" : ""} }
@@ -191,13 +192,14 @@ ${v.code}
   let displacement = (m * vec4f(axis,0)).xyz;` : `let current = local;
   let normal = authored;
   let displacement = axis;`}
-  var p = position(VertIn(current,normal,uv,motion.clock,k,restP,restN,displacement,copy));
+  ${checked ? `let made = position(VertIn(current,normal,uv,motion.clock,k,restP,restN,displacement,copy));
+  let p = checkedCorner(shape.check,id.x,made,current);` : `var p = position(VertIn(current,normal,uv,motion.clock,k,restP,restN,displacement,copy));
   // A NaN takes a triangle out of the ray structure, and an update in place
   // can neither remove nor add one. Such a vertex stays where it was before.
   let special = vec3u(0x7f800000u);
   if (any((bitcast<vec3u>(p) & special) == special)) {
     p = select(current, vec3f(0), any((bitcast<vec3u>(current) & special) == special));
-  }
+  }`}
   ${layoutInfo.track ? `// Each invocation owns both records for one vertex. Save its
   // displacement before overwriting the previous pose in place.
   let previous = ${layoutInfo.resultWidth}u * shape.capacity + 3u*id.x;
@@ -441,6 +443,11 @@ class Deformed extends DrawnVertices {
   frame = 0;
   revision = 0;
   changed = false;
+  /** The mesh to name if its shape is broken, and what is wrong with it: then no ray may meet it. */
+  mesh?: T.Mesh;
+  issue?: ShapeIssue;
+  readonly place?: CheckPlace;
+  private readonly checks?: ShapeChecks;
   group?: GPUBindGroup;
   program?: Kernel;
   indices?: GPUBuffer;
@@ -452,8 +459,10 @@ class Deformed extends DrawnVertices {
 
   readonly stride: number;
   constructor(device: GPUDevice, count: number, allocate: ReadStorage, stride: number, copies: number,
-      {width,words,resultWidth,track,table}: VertexLayout, capacity: number, objects?: ObjectLayout) {
+      {width,words,resultWidth,track,table}: VertexLayout, capacity: number, objects?: ObjectLayout, checks?: ShapeChecks) {
     super(track);
+    this.checks = checks;
+    this.place = checks?.place();
     this.resultWidth = resultWidth;
     if (words) this.pose = new MeshPose(device,words);
     this.stride = stride;
@@ -483,7 +492,8 @@ class Deformed extends DrawnVertices {
     const edited = resized || rebound || rest.changed === rest.frame || this.program !== kernel;
     if (rebound || this.program !== kernel || this.uniforms !== bindings || this.bound !== bindings.bound || !same(written, this.written)) {
       this.group = kernel.group(device, kernel.resources<Bindable>({ ...bindings.resources, ...streams, source: rest.buffer,
-        result: this.buffer, motion: bindings.buffer, shape: this.dimensions, placement: this.instances?.buffer, pose: this.pose?.buffer }));
+        result: this.buffer, motion: bindings.buffer, shape: this.dimensions, checks: this.place?.page.buffer,
+        placement: this.instances?.buffer, pose: this.pose?.buffer }));
       this.source = rest.buffer;
       this.uniforms = bindings;
       this.program = kernel;
@@ -496,7 +506,7 @@ class Deformed extends DrawnVertices {
     this.enabled = !resized && this.changed && this.revision > 0 ? 1 : 0;
     if (!this.changed) return 0;
     if (resized) {
-      const shape = Object.assign(Dimensions.create(), { count: objects?.vertices ?? this.count, copies, capacity: this.capacity, first, end });
+      const shape = Object.assign(Dimensions.create(), { count: objects?.vertices ?? this.count, copies, capacity: this.capacity, first, end, check: this.place?.index ?? 0 });
       device.queue.writeBuffer(this.dimensions, 0, Dimensions.bytes(shape));
       if (objects) device.queue.writeBuffer(this.buffer, 4*this.table, objects.blocks.slice(0, 2*copies).map(n => n | TAG));
       this.uploaded = layout;
@@ -551,10 +561,13 @@ class Deformed extends DrawnVertices {
       }
       this.bundles.clear();
     }
-    if (replacement) replacement.take(this);
-    else this.clearViews();
+    if (replacement) {
+      replacement.take(this);
+      replacement.issue = this.issue;
+    } else this.clearViews();
     this.pose?.buffer.destroy();
     this.instances?.dispose();
+    if (this.place) this.checks!.release(this.place);
     this.output.dispose();
     this.dimensions.destroy();
     this.faceInfo?.destroy();
@@ -661,6 +674,9 @@ function vertexReader(lookup: (object: T.Object3D, material: T.Material) => Defo
     enabled.value = d?.enabled ?? 0;
     return d?.output ?? idle;
   });
+  // The pipeline leaves out a triangle with a corner that is no number. Such a corner is on a line in the buffer, for the
+  // rays, and is none again here. As bits, since a uniform that is NaN would never equal its last upload.
+  const none = uintBitsToFloat(nodeUniform(0x7fc00000, "uint")) as unknown as T.Node<"float">;
   const vertex = Fn((_: [], { object }: T.NodeBuilder) => {
     if (!isBatched(object!)) return instanceIndex.mul(stride).add(vertexIndex);
     const block = table.add(batchIndirectIndex.mul(2));
@@ -669,7 +685,8 @@ function vertexReader(lookup: (object: T.Object3D, material: T.Material) => Defo
   });
   const offset = vertex().mul(3);
   const previous = offset.add(plane);
-  const position = vec3(result.element(offset), result.element(offset.add(1)), result.element(offset.add(2)));
+  const x = result.element(offset), y = result.element(offset.add(1)), z = result.element(offset.add(2));
+  const position = vec3(select(y.equal(LOST).and(z.equal(LOST)), none, x), y, z);
   const local = vec3(result.element(previous), result.element(previous.add(1)), result.element(previous.add(2)));
   const delta = varying(modelWorldMatrix.mul(vec4(local.mul(enabled), 0)).xyz);
   return {
@@ -761,6 +778,8 @@ export class DeformationPass {
   private reader?: ReturnType<typeof vertexReader>;
   private readonly groupSources = new WeakMap<T.Material, T.Material>();
   private readonly inputs = new DeformationInputs();
+  /** Only where a broken shape hangs the GPU. Elsewhere such a vertex stays where it was before its program. */
+  private readonly checks?: ShapeChecks;
   private displacementMaps = new WeakMap<T.Material,ReturnType<typeof displacement>>();
   private entries = new Map<T.BufferGeometry, Map<object, Deformed>>();
   private readonly shadowKeys = new WeakMap<object,object>();
@@ -782,10 +801,13 @@ export class DeformationPass {
   private readonly params: NodeMaterialFrame;
   bytes = 0;
   dispatched = 0;
+  /** Copies of zero size in the shapes of this frame */
+  stackedCopies = 0;
 
   constructor(device: GPUDevice, renderer: T.WebGPURenderer, allocate: ReadStorage, texture: (t:T.Texture)=>GPUTexture,
-      errorOf?: ErrorOf) {
+      errorOf?: ErrorOf, checked = false) {
     this.kernels = new Kernels(errorOf);
+    if (checked) this.checks = new ShapeChecks(device);
     this.renderer = renderer;
     this.texture = texture;
     this.device = device;
@@ -795,8 +817,9 @@ export class DeformationPass {
 
   begin(scene: T.Scene, camera: T.Camera, time: number) {
     this.inputs.begin(++this.frame);
+    this.checks?.begin();
     this.live.length = 0;
-    this.bytes = this.dispatched = 0;
+    this.bytes = this.dispatched = this.stackedCopies = 0;
     this.params.scene = scene;
     this.params.camera = camera;
     this.params.time = time;
@@ -817,7 +840,7 @@ export class DeformationPass {
       if (!plan) plans.set(o.geometry, plan = new DrawnVertices(track));
       this.show(o,m,vertex,plan);
     }
-    programs.set(variant,()=>new Shader(variant,positionShader(vertex,layout)));
+    programs.set(variant,()=>new Shader(variant,positionShader(vertex,layout,!!this.checks)));
     if (hits.some(hit=>hit?.normal)) {
       const textured = hits.some(hit=>hit?.attr?.textured);
       const wire = hits.some(hit=>hit?.attr?.wire);
@@ -955,7 +978,7 @@ export class DeformationPass {
         count*stride*4 > max || corners*4 > max || total*resultWidth*4 > max || words*4 > max ||
         copies*(16+width*4)*4 > max ||
         Math.max(total, corners/3) > 64*limits.maxComputeWorkgroupsPerDimension) return;
-    const kernel = this.kernels.make(variant,()=>new Shader(variant,positionShader(vertex,layout)),this.device);
+    const kernel = this.kernels.make(variant,()=>new Shader(variant,positionShader(vertex,layout,!!this.checks)),this.device);
     if (!kernel) return;
     let group = this.entries.get(g);
     if (!group) this.entries.set(g, group = new Map());
@@ -977,7 +1000,7 @@ export class DeformationPass {
         (d.instances?.width ?? 0) !== (copies ? width : 0) || (d.pose?.words ?? 0) !== words || d.resultWidth !== resultWidth) {
       const reserve = copies > capacity ? Math.min(maxCopies, Math.max(copies, Math.ceil(capacity*1.5))) : copies;
       const room = objects ? Math.max(total, Math.min(Math.ceil((d?.capacity ?? 0)*1.5), Math.floor(max/4/layout.table) - 2*reserve)) : count*(reserve || 1);
-      const next = new Deformed(this.device, count, this.allocate, stride, reserve, layout, room, objects);
+      const next = new Deformed(this.device, count, this.allocate, stride, reserve, layout, room, objects, this.checks);
       const plan = !d && !shadow && this.planned.get(source)?.get(o.geometry);
       if (plan) next.take(plan);
       d?.dispose(next);
@@ -985,6 +1008,7 @@ export class DeformationPass {
       d = next;
     }
     if (d.frame !== this.frame) {
+      d.mesh = o;
       const bindings = this.bind(o,m,vertex,layout.slots,d);
       if (!bindings) return;
       if (d.pose) {
@@ -997,6 +1021,8 @@ export class DeformationPass {
         const bytes = instances.update(this.device,o,g,columns,copies);
         this.bytes += bytes;
         if (bytes) d.changed = true;
+        this.stackedCopies += instances.stacked;
+        tellStacked(o,instances.stacked,copies,count);
       }
       // What has a pose has these buffers to itself. Others may share them, each with a range of its own.
       d.reads = pose && !copies ? readBy(g, ranges) : undefined;
@@ -1036,12 +1062,36 @@ export class DeformationPass {
   record(graph: RenderGraph) {
     const due = this.live.filter(d => d.changed), count = ({ reads, total }: Deformed) => reads ? reads.vertices[1]-reads.vertices[0] : total;
     for (const d of due) this.dispatched += count(d);
-    if (due.length) graph.addComputePass("ThreeRT deformed vertices").allowPassCulling(false).setRenderFunc(({ compute }) => {
+    if (!due.length) return;
+    if (this.checks) graph.addUnsafePass("Clear shape checks").allowPassCulling(false).setRenderFunc(({ encoder }) => this.checks!.clear(encoder, due as Checked[]));
+    graph.addComputePass("ThreeRT deformed vertices").allowPassCulling(false).setRenderFunc(({ compute }) => {
       for (const d of due) {
         dispatch(compute,this.device,d.program!,d.group!,count(d));
         d.changed = false;
       }
     });
+    if (this.checks) graph.addUnsafePass("Copy shape checks").allowPassCulling(false).setRenderFunc(({ encoder }) => this.checks!.copy(encoder, due as Checked[]));
+  }
+
+  /** Asks for the checks of the shapes that `dispatch` has worked out. Where nothing waits for the GPU before it traces, the
+   *  next frame asks, and learns some frames later which of them no ray may meet. */
+  askShapes() { this.checks?.ask(); }
+
+  /** For a queue that looks at these shapes itself, and has their checks from now on. */
+  looks() { return this.checks?.looksOf(); }
+  handOver() { this.checks?.handOver(); }
+  /** Whether that queue has left out rays because of a shape that is out of the scene now. */
+  missedRays() { return this.checks?.missedRays() ?? false; }
+
+  /** Buffers of the shapes that turned out broken. The rays of this frame are not to meet them. */
+  brokenShapes() { return this.checks?.arrived().map(d => (d as Deformed).buffer) ?? []; }
+
+  /** A scene without another mesh in it has no frame that traces, and so none that would find a broken shape whole again. */
+  recheck(graph: RenderGraph, frame: number) {
+    if (!this.live.some(d => d.issue && d.changed)) return;
+    graph.beginRecording(frame);
+    this.record(graph);
+    graph.endRecordingAndExecute();
   }
 
   // Run after table growth / writes, before visibility. A global upload
@@ -1260,6 +1310,7 @@ export class DeformationPass {
     this.reader?.dispose();
     this.reader = undefined;
     this.inputs.dispose();
+    this.checks?.dispose();
     this.entries.clear();
     this.draws.clear();
     this.live.length = 0;

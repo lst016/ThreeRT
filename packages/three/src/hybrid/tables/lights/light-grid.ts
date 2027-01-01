@@ -2,7 +2,7 @@
 import type { RenderGraph } from "../../graph/graph.ts";
 import { Shader } from "../../graph/shader.ts";
 import { Light, lightWGSL } from "../../shared/light.ts";
-import { lightTableWGSL } from "./light-table.ts";
+import { lightTableWGSL, maxLights } from "./light-table.ts";
 
 // Cubes of cells around the camera, each twice as wide as the one inside it.
 const levels = 8;
@@ -69,7 +69,7 @@ fn lightWord(walk: LightWalk) -> u32 {
   return select(0xffffffffu, (1u << (left & 31u)) - 1u, left < 32u);
 }
 fn walkLights(list: LightList, p: vec3f) -> LightWalk {
-  var walk = LightWalk(list.first, list.count, 0u, 0u, 0u);
+  var walk = LightWalk(list.first, min(list.count, ${maxLights}u), 0u, 0u, 0u);
   if (list.count > 0u) {
     walk.cell = lightCell(list, p);
     walk.bits = lightWord(walk);
@@ -124,6 +124,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let cell = id.x;
   if (cell > ${outside}u) { return; }
   let list = lightList(0u);
+  let count = min(list.count, ${maxLights}u);
   let level = cell / ${side ** 3}u;
   let width = list.width * FINEST * exp2(f32(level));
   let c = vec3f(vec3u(cell, cell / ${side}u, cell / ${side ** 2}u) % ${side}u);
@@ -133,11 +134,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let box = Box(low, low + size, low + 0.5 * size, 0.8661 * size);
   let far = cell == ${outside}u;
   var least = 0.0;
-  for (var i = 0u; i < list.count && list.endless > 0u && !far; i++) { least += max(0.0, received(lightAt(list.first + i), box).x); }
-  least *= ${negligible} / f32(max(list.count, 1u));
-  for (var part = 0u; part < list.stride; part++) {
+  for (var i = 0u; i < count && list.endless > 0u && !far; i++) { least += max(0.0, received(lightAt(list.first + i), box).x); }
+  least *= ${negligible} / f32(max(count, 1u));
+  for (var part = 0u; part < min(list.stride, ${gridStride(maxLights)}u); part++) {
     var bits = vec4u(0);
-    for (var i = 128u * part; i < min(list.count, 128u * (part + 1u)); i++) {
+    for (var i = 128u * part; i < min(count, 128u * (part + 1u)); i++) {
       let light = lightAt(list.first + i);
       var reaches = false;
       if (far) {

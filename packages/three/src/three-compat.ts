@@ -223,11 +223,37 @@ export interface RayScene extends ReconstructionAPI {
     deforming?: boolean | "skin"
   ): number;
   build(): number;
+  /** Asked after `build` and before the scene is traced. With an issue it may not be traced. */
+  confirm?(looks?: RayLooks): "gpu-interrupted" | "gpu-unstable" | "gpu-hung-before" | null;
+  /** The last `confirm` with `looks` did not wait. The queue lets the rays of this frame go only once the builds are known to
+   *  have succeeded and none of the shapes is broken. Otherwise it leaves them out, and the image before stays. */
+  readonly handed?: boolean;
+  /** `confirm` waits for the GPU. What was asked of it before can be read afterwards. */
+  readonly confirms?: boolean;
+  /** After `build`: takes what was built from these positions out of the way of every ray, in a further build of the top
+   *  level that also needs a `confirm`. Whether there was anything. */
+  hide?(positions: readonly GPUBuffer[]): boolean;
   destroy(): void;
 }
 
+/** The checks of shapes that the queue is to read before it lets rays go */
+export interface RayLooks {
+  /** Whose shapes: one number for each scene, never given twice. */
+  scene: number;
+  /** Counts the builds of that scene. */
+  number: number;
+  /** The last of them whose broken shapes are out of the scene now. */
+  known: number;
+  /** Buffers with the checks (`checkWGSL`), the places in them, and which have too many corners to be all in one point. */
+  shapes: readonly { buffer: GPUBuffer; places: readonly number[]; many: readonly boolean[] }[];
+}
+
 export interface NativeBackend {
-  device?: GPUDevice & { createRayScene?(): RayScene };
+  device?: GPUDevice & {
+    createRayScene?(): RayScene;
+    /** Asked before each traced view: an `issue` forbids rays, a new `generation` voids all that was traced before. */
+    rayStatus?(): { generation: number; issue: "gpu-interrupted" | "gpu-unstable" | "gpu-hung-before" | null };
+  };
   get(a: T.BufferAttribute): { buffer: GPUBuffer };
   get(t: T.Texture): { texture: GPUTexture };
 }
