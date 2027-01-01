@@ -2771,7 +2771,7 @@ test("a batch with a material for each group is left to the camera", () => {
   const stats = f.frame();
   assert.equal(stats.instances, 0);
   assert.equal(stats.skippedMeshes, 0);
-  assert.ok(f.draws.camera.receives(batch, batch.material[0]));
+  assert.ok(f.draws.camera.receives(batch, (batch.material as unknown as T.Material[])[0]));
   batch.material = plain;
   batch.geometry.clearGroups();
   assert.equal(f.frame().instances, 4);

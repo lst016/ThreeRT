@@ -81,10 +81,6 @@ function host(options: HybridOptions, settings: Settings, loop: (() => void) | n
         end() {},
       };
     },
-    beginRenderPass({ label, colorAttachments }: any) {
-      const { dispatchWorkgroups, ...pass } = this.beginComputePass({ label });
-      return { ...pass, draw(corners: number) { dispatchWorkgroups(corners); for (const { view } of colorAttachments) write(view.texture, label); } };
-    },
     copyTextureToTexture: (a: { texture: Resource }, b: { texture: Resource }) => copy(a.texture, b.texture),
     copyBufferToBuffer: (a: Resource, _: number, b: Resource) => copy(a, b),
     clearBuffer(buffer: Resource, at = 0, size?: number) { commands.push(`clear ${buffer.kind}: ${at}, ${size ?? "all"}`); write(buffer, "clear"); },
