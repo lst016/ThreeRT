@@ -6,6 +6,7 @@ import { type planSampling, viewUpscaler, type HybridOptions, type HybridStats, 
 import { ViewBudget, ViewTimer } from "../../view/resolution.ts";
 import type { RenderGraph } from "../../graph/graph.ts";
 import { SuperResolution } from "./superres.ts";
+import { AveragedResolution } from "./averaged.ts";
 import type { ReconstructionAPI, ReconstructionStatus } from "../../../three-compat.ts";
 import { displayResolve } from "./resolve.ts";
 import { AttachmentResolve, canResolveAttachments } from "./attachments.ts";
@@ -76,6 +77,8 @@ export class Reconstruction {
   private readonly single = new THREE.RenderTarget(1, 1, { type: THREE.HalfFloatType });
   private attachments?: AttachmentResolve;
   private superResolution?: SuperResolution;
+  private averaged?: AveragedResolution;
+  private readonly filter: HybridOptions["temporalFilter"];
   private readonly graph: RenderGraph;
   readonly budget: ViewBudget;
   private readonly timer?: ViewTimer;
@@ -111,6 +114,7 @@ export class Reconstruction {
     this.mode = options.denoiser === "dlss-rr" || options.denoiser === "metalfx-denoised" ?
       options.denoiser : viewUpscaler(options);
     this.graph = graph;
+    this.filter = options.temporalFilter;
     const ceiling = this.mode === "off" ? 1 : options.renderScale ?? (options.targetFps || options.maxRenderPixels ? 1 : 2/3);
     this.budget = new ViewBudget(options, ceiling);
     this.dynamic = !!options.targetFps && this.mode !== "off";
@@ -190,8 +194,9 @@ export class Reconstruction {
 
   private offset(provider: ReconstructionStatus | undefined, w: number, h: number, frame: number, own?: THREE.Vector2): [number, number] {
     if (!provider) return [0,0];
-    const { method, input: [iw] } = provider;
+    const { method, input: [iw,ih] } = provider;
     if (method === "temporal" && own) return [own.x,own.y];
+    if (method === "temporal" && this.filter === "averaged" && iw * 2 === w && ih * 2 === h) return [frame & 1 ? 0.25 : -0.25, frame & 2 ? 0.25 : -0.25];
     // Eight samples for every pixel of the display.
     const period = method === "fsr" || method === "temporal" ? Math.floor(8 * (w / iw) ** 2) : 32;
     const i = frame % period + 1;
@@ -268,11 +273,18 @@ export class Reconstruction {
     let shown = provider, gbuffer: NormalTarget;
     const { graph } = this;
     const superResolve = () => {
-      this.superResolution ??= new SuperResolution(graph.device);
-      // The motion of the ray lighting is the way back to the last frame, in input pixels.
-      this.superResolution.record(graph, { color: get(source), depth: get(gbuffer.depthTexture!), velocity: temporal!.velocity!,
-        motionScale: [-1 / iw, -1 / ih], output: get(output), camera: camera as THREE.PerspectiveCamera, projection, dx, dy,
-        exposure, reset: dispatched || params[34] !== 0 });
+      if (this.filter === "averaged") {
+        this.averaged ??= new AveragedResolution(graph.device);
+        this.averaged.record(graph, { color: get(source), depth: get(gbuffer.depthTexture!), velocity: temporal!.velocity!,
+          known: gbuffer.vertexDelta && get(gbuffer.vertexDelta), motionScale: [-1 / iw, -1 / ih], output: get(output),
+          camera: camera as THREE.PerspectiveCamera, projection, dx, dy, reset: dispatched || params[34] !== 0 });
+      } else {
+        this.superResolution ??= new SuperResolution(graph.device, this.filter === "lean");
+        // The motion of the ray lighting is the way back to the last frame, in input pixels.
+        this.superResolution.record(graph, { color: get(source), depth: get(gbuffer.depthTexture!), velocity: temporal!.velocity!,
+          motionScale: [-1 / iw, -1 / ih], output: get(output), camera: camera as THREE.PerspectiveCamera, projection, dx, dy,
+          exposure, reset: dispatched || params[34] !== 0 });
+      }
     };
     const upscale = (surfaces: NormalTarget) => {
       gbuffer = surfaces;
@@ -360,6 +372,7 @@ export class Reconstruction {
     this.single.dispose();
     this.attachments?.dispose();
     this.superResolution?.dispose();
+    this.averaged?.dispose();
     this.output.dispose();
     this.material.dispose();
   }

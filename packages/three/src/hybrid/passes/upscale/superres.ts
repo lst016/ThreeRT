@@ -27,7 +27,10 @@ const View = struct("View", {
   hasPast: f32,
 });
 
-const shader = new Shader("ThreeRT super resolution", /* wgsl */ `
+const shaders: Shader[] = [];
+/** `lean`: history that has not moved is read as it is, the cubic reads of the other leave out the corners, and neither
+ * surfaces that part nor lines thinner than a sample are looked for. */
+const shader = (lean: boolean) => shaders[Number(lean)] ??= new Shader(`ThreeRT super resolution${lean ? ", lean" : ""}`, /* wgsl */ `
 // The second pass, and the frames of a surface, the thin lines and the diverging motion of the first one, are a WGSL
 // port of the accumulation of AMD FidelityFX Super Resolution 3.1.6, without its luma history, detection of shading
 // changes and automatic exposure:
@@ -161,11 +164,11 @@ fn thin(p: vec2i, last: vec2i) -> f32 {
   held = select(0.0, held, held > 0.015);
   let speed = speedOf(motion);
   var diverges = 0.0;
-  if (speed > 0.01) {
+  if (${lean ? "false" : "speed > 0.01"}) {
     let there = look(clamp(vec2i(place * view.size), vec2i(0), last), last);
     diverges = (1.0 - saturate(speedOf(there.motion) / speed)) * saturate(speed / 10.0) * min(there.near, near) / max(there.near, near);
   }
-  return Surface(vec4f(motion, diverges, 0.0), vec4f(held, hidden, saturate(0.75 - far / 20.0), thin(p, last) * (1.0 - diverges)),
+  return Surface(vec4f(motion, diverges, 0.0), vec4f(held, hidden, saturate(0.75 - far / 20.0), ${lean ? "0.0" : "thin(p, last) * (1.0 - diverges)"}),
     vec4f(own, saturate(held + FRAME), 0.0, 0.0));
 }
 
@@ -205,7 +208,9 @@ fn lanczos4(f: f32) -> vec4f {
 // Repeated linear filtering would blur whatever moves. What a sharper filter adds beside an edge is cut off again.
 fn remember(uv: vec2f) -> vec4f {
   let p = uv * view.outputSize - 0.5;
-  let q = floor(p);
+${lean ? `  let close = round(p);
+  if (all(abs(p - close) < vec2f(0.004))) { return textureLoad(history, clamp(vec2i(close), vec2i(0), vec2i(view.outputSize) - 1), 0); }
+` : ""}  let q = floor(p);
   let x = lanczos4(p.x - q.x);
   let y = lanczos4(p.y - q.y);
   // One linear read takes both of the middle rows, and both of the middle columns.
@@ -214,9 +219,11 @@ fn remember(uv: vec2f) -> vec4f {
   let u = (q.x + vec3f(-0.5, 0.5 + x.z / across.y, 2.5)) / view.outputSize.x;
   let v = (q.y + vec3f(-0.5, 0.5 + y.z / down.y, 2.5)) / view.outputSize.y;
   var sum = vec4f(0.0);
-  for (var j = 0; j < 3; j++) {
+${lean ? "  var whole = 0.0;\n" : ""}  for (var j = 0; j < 3; j++) {
     for (var i = 0; i < 3; i++) {
-      sum += textureSampleLevel(history, linear, vec2f(u[i], v[j]), 0.0) * (across[i] * down[j]);
+${lean ? `      if (i != 1 && j != 1) { continue; }
+      whole += across[i] * down[j];
+` : ""}      sum += textureSampleLevel(history, linear, vec2f(u[i], v[j]), 0.0) * (across[i] * down[j]);
     }
   }
   let last = vec2i(view.outputSize) - 1;
@@ -229,7 +236,7 @@ fn remember(uv: vec2f) -> vec4f {
       high = max(high, c);
     }
   }
-  return clamp(sum, low, high);
+  return clamp(sum${lean ? " / whole" : ""}, low, high);
 }
 
 @fragment fn resolve(@builtin(position) at: vec4f) -> Resolved {
@@ -240,7 +247,7 @@ fn remember(uv: vec2f) -> vec4f {
   let f = p - base - 0.5;
   let motion = textureLoad(motions, clamp(vec2i(uv * view.size), vec2i(0), last), 0).xy;
   let past = textureSampleLevel(pasts, linear, p / view.size, 0.0);
-  let diverges = textureSampleLevel(motions, linear, p / view.size, 0.0).z;
+  let diverges = ${lean ? "0.0" : "textureSampleLevel(motions, linear, p / view.size, 0.0).z"};
   let place = uv - motion;
   let speed = speedOf(motion);
   let begins = past.x < 0.01 || any(place < vec2f(0.0)) || any(place > vec2f(1.0));
@@ -249,7 +256,8 @@ fn remember(uv: vec2f) -> vec4f {
   var old = vec4f(0.0);
   if (!begins) { old = remember(place); }
 
-  // A line thinner than a sample is hit only now and then. Each hit locks its pixel for about ten turns of the
+  let scale = view.outputSize / view.size;
+${lean ? "  let lock = 0.0;\n  let locked = 0.0;\n" : `  // A line thinner than a sample is hit only now and then. Each hit locks its pixel for about ten turns of the
   // jitter: from one on the history stays there although the samples around do not show the line.
   let lost = max(diverges, past.y);
   var lock = max(0.0, old.a - 2.0 * lost);
@@ -257,11 +265,10 @@ fn remember(uv: vec2f) -> vec4f {
   if (all(floor((base + 0.5 + view.jitter) / view.size * view.outputSize) == floor(at.xy))) {
     lock = min(2.0, lock + textureLoad(pasts, clamp(vec2i(base), vec2i(0), last), 0).a);
   }
-  let scale = view.outputSize / view.size;
   lock = max(0.0, lock - 0.1 / (8.0 * scale.x * scale.x) * (1.0 - lost));
   let next = uv + motion;
   if (any(next < vec2f(0.0)) || any(next > vec2f(1.0))) { lock = 0.0; }
-
+`}
   // The more history there is, the less has to come from samples further off.
   let most = min(1.99, scale.x);
   let kernel = mix(max(1.0, (1.0 + most) * 0.3), most, min(1.0 - 0.5 * past.y, saturate(kept * 5.0)));
@@ -348,17 +355,19 @@ export class SuperResolution {
   private readonly seen: GPUTexture[] = [];
   private histories: GPUTexture[] = [];
   private flip = 0;
+  private readonly shader: Shader;
   private readonly inverse = new THREE.Matrix4();
   private readonly previous = new THREE.Matrix4();
 
-  constructor(device: GPUDevice) {
+  constructor(device: GPUDevice, lean = false) {
     this.device = device;
+    this.shader = shader(lean);
     this.buffer = device.createBuffer({ size: View.size, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.sampler = device.createSampler({ minFilter: "linear", magFilter: "linear" });
   }
 
   record(graph: RenderGraph, input: SuperResolutionInput) {
-    const { device, view } = this, { color, output, camera, projection: { elements: p } } = input;
+    const { device, view, shader } = this, { color, output, camera, projection: { elements: p } } = input;
     const before = this.flip, now = this.flip ^= 1;
     if (!fits(this.histories[0], output)) {
       for (const texture of this.histories) texture.destroy();

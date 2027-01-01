@@ -138,6 +138,9 @@ export interface HybridOptions {
   denoiser?: "off" | "spatial" | "temporal" | "auto" | "oidn" | JointDenoiser;
   /** Reconstruct the HDR frame before post processing. Explicit OIDN is offline only. */
   upscaler?: Upscaler;
+  /** How the built-in upscaler keeps its history. "accumulated" follows FSR 3.1, "lean" is the same with
+   * fewer reads and without a search for thin lines, and "averaged" is a running average of the samples near each pixel. Default "accumulated". */
+  temporalFilter?: "accumulated" | "lean" | "averaged";
   /** Render resolution relative to display when using a reconstruction method. */
   renderScale?: number;
   /** Optional internal pixel budget. Applies before the effect-specific ray grids. */
@@ -574,6 +577,8 @@ export function checkHybridOptions(options: RayTracingOptions) {
     throw new RangeError("raySpread must be 1 or 2");
   if (options.reflectionRoughness !== undefined && !(options.reflectionRoughness > 0 && options.reflectionRoughness <= 1))
     throw new RangeError("reflectionRoughness must be above 0 and at most 1");
+  if (options.temporalFilter !== undefined && !["accumulated", "lean", "averaged"].includes(options.temporalFilter))
+    throw new RangeError("temporalFilter must be accumulated, lean or averaged");
   for (const name of ["probeRayShare", "radianceRayShare"] as const) {
     const share = options[name];
     if (share !== undefined && ![1, 0.5, 0.25].includes(share)) throw new RangeError(name + " must be 1, 0.5 or 0.25");
