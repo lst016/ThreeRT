@@ -184,6 +184,11 @@ export interface HybridOptions {
    * light of the last frame and that of the probes beside it. Probes on surfaces that have just come into the picture
    * trace all of them. Default 1. */
   probeRayShare?: 1 | 0.5 | 0.25;
+  /** The application vouches that the camera draws every opaque surface where the G-buffer has it, also those with render
+   * callbacks or a discard. The camera pass then always starts with the depth of the G-buffer, and materials behind
+   * another surface do not run. By default one such draw in the picture is enough to go without. `stats.depthReused`
+   * tells whether it does. */
+  trustDepth?: boolean;
   /** Glass, water and smoke take their indirect light from cells in the air, on by default when `diffuseSamples` is at
    * least one. Runs only while the camera sees such a surface. Set false to leave them the environment and the ambient
    * light, as if nothing stood in the way. The cells are 64 pixels wide, or 32 with diffuse rays at full rate. */
@@ -575,7 +580,7 @@ export function checkHybridOptions(options: RayTracingOptions) {
   }
   if (options.reserveTriangles !== undefined && !(Number.isInteger(options.reserveTriangles) && options.reserveTriangles >= 0))
     throw new RangeError("reserveTriangles must be a nonnegative integer");
-  for (const name of ["finiteLightSpecular", "reflectionGuide", "specularAA", "reflectionDenoising", "radianceCache", "screenProbes", "lightVolume", "materialBinning", "stillOcclusion", "retainedPrepass", "rayChunks", "nearLights", "leanVaryings", "interleavedAO", "interleavedGI", "tintedShadows", "cutoutPass", "solidReflections", "closedProxies"] as const) {
+  for (const name of ["finiteLightSpecular", "reflectionGuide", "specularAA", "reflectionDenoising", "radianceCache", "screenProbes", "lightVolume", "materialBinning", "stillOcclusion", "retainedPrepass", "trustDepth", "rayChunks", "nearLights", "leanVaryings", "interleavedAO", "interleavedGI", "tintedShadows", "cutoutPass", "solidReflections", "closedProxies"] as const) {
     if (options[name] !== undefined && typeof options[name] !== "boolean")
       throw new TypeError(name + " must be a boolean");
   }

@@ -13,8 +13,11 @@ export class DepthSeed {
   private readonly material = new T.NodeMaterial();
   private readonly depth = textureLoad(new T.DepthTexture(1, 1, T.FloatType), ivec2(screenCoordinate));
   private alike = true;
+  private readonly trusted: boolean;
 
-  constructor(reversed: boolean) {
+  /** `trusted`: the application vouches for its draws. */
+  constructor(reversed: boolean, trusted = false) {
+    this.trusted = trusted;
     const m = this.material, geometry = new T.BufferGeometry(), found = this.depth.x;
     // One triangle over the whole picture.
     geometry.setAttribute("position", new T.Float32BufferAttribute([-1, 3, 0, -1, -1, 0, 3, -1, 0], 3));
@@ -32,11 +35,12 @@ export class DepthSeed {
 
   /** Before the G-buffer is drawn. */
   begin(scene: T.Scene) {
-    this.alike = !callsBack(scene);
+    this.alike = this.trusted || !callsBack(scene);
   }
 
   /** For everything in the picture. `discards` tells whether the camera leaves out pixels that the G-buffer has. */
   add(object: T.Object3D, material: T.Material, receives: boolean, discards: (material: T.Material) => boolean) {
+    if (this.trusted) return;
     this.alike &&= receives ? drawsAlike(object, material) && !discards(material) : !material.stencilWrite;
   }
 

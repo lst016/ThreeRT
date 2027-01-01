@@ -422,6 +422,8 @@ The camera pass starts with the depth that the G-buffer has found, so the materi
 
 An object with `stencilWrite` that is not traced and a `BundleGroup` have the same effect. MSAA, a logarithmic depth buffer and `scene.overrideMaterial` do not use it either.
 
+An application whose callbacks change nothing about where a surface is, for example only how many instances are drawn, can set `trustDepth: true`. Nothing in this list then keeps the depth away.
+
 This makes the first frame of a scene longer. Use `compileAsync` to prepare it behind a loading screen. Another set of lights, another environment or another effect can need new shaders for everything. What is in the picture then gets them at once and the rest as time allows. An object that is added inside the picture is drawn right away and can hold up that frame. Objects with `visible = false` and those on layers that the camera does not show are not prepared. Neither are auxiliary cameras or views without rays.
 
 Three draws an `InstancedMesh` as a whole: when one tree of a forest is in the picture, the vertex stage runs for all of them, in the G-buffer and again in the camera pass. Here the GPU asks every copy first and both passes draw only those whose sphere is in the picture. Rays still meet every copy, so shadows, reflections and indirect light do not change, and neither does the image. There is nothing to set. `stats.askedCopies` counts the copies that were asked. A mesh is drawn whole when

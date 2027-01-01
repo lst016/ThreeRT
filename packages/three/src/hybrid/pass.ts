@@ -399,7 +399,7 @@ export class VisibilityPass {
       traceReflections: params.reflectionRays > 0 && options.reflectionGuide !== false,
       materialGuides: this.reconstruction?.wantsMaterial,
     });
-    this.seed = new DepthSeed(this.renderer.reversedDepthBuffer);
+    this.seed = new DepthSeed(this.renderer.reversedDepthBuffer, options.trustDepth);
     this.lighting = new CameraLighting({
       outputs: this.outputs,
       gloss: this.gloss,
