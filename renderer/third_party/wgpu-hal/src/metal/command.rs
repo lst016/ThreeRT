@@ -632,7 +632,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
     unsafe fn continue_encoding(&mut self, last: &super::CommandBuffer) {
         debug_assert!(self.recording && self.raw_cmd_buf.is_none());
-        if !last.note.is_heavy() {
+        if !last.note.waits() {
             self.raw_cmd_buf = last.raw.clone();
             self.continued = self.raw_cmd_buf.is_some();
         }
@@ -1745,6 +1745,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         mut offset: wgt::BufferAddress,
         draw_count: u32,
     ) {
+        self.note.sized = true;
         if unsafe { self.defer_multi_draw_via_icb(IcbDrawKind::Draw, buffer, offset, draw_count) } {
             return;
         }
@@ -1767,6 +1768,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         mut offset: wgt::BufferAddress,
         draw_count: u32,
     ) {
+        self.note.sized = true;
         let kind = {
             let index = self.state.index.as_ref().unwrap();
             IcbDrawKind::DrawIndexed {
@@ -1801,6 +1803,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         mut offset: wgt::BufferAddress,
         draw_count: u32,
     ) {
+        self.note.sized = true;
         let kind = {
             let ts = self.state.stage_infos.ts.raw_wg_size;
             let ms = self.state.stage_infos.ms.raw_wg_size;
@@ -2018,6 +2021,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         buffer: &super::Buffer,
         offset: wgt::BufferAddress,
     ) {
+        self.note.sized = true;
         let encoder = self.state.compute.as_ref().unwrap();
         unsafe {
             encoder

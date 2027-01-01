@@ -4,7 +4,9 @@
 //! The failure of one does not stop those behind it: in six recorded resets of an M4 Max the first command buffer hung,
 //! the next one hung 4.0 s later, and macOS refuses a process after its second reset. So command buffers that build or
 //! trace acceleration structures go one at a time, each only after the one before is known to have ended well. After a
-//! failure the rest of the submission's are withheld: at most one of them can hang. All others are committed as always.
+//! failure the rest of the submission's are withheld: at most one of them can hang. All others are committed as always, and
+//! with a thread for the queue ([`super::line`]) without waiting for a heavy one before them. One whose size the GPU reads
+//! from a buffer waits as well: rays may have written it.
 //!
 //! This file has no Metal types: `rustc --edition 2021 --test src/metal/gate.rs` builds its tests.
 
@@ -17,6 +19,8 @@ pub struct Note {
     pub builds: bool,
     /// It has a pass that can trace rays
     pub traces: bool,
+    /// The GPU works out how much it has to do: a dispatch or a draw with its size in a buffer. Rays may have written that
+    pub sized: bool,
     /// [`super::fault::GpuFaults::failures`] when its recording began
     pub since: u64,
     /// The label of its compute pass. Its time on the GPU is kept under this name
@@ -30,6 +34,12 @@ impl Note {
     /// Whether it can keep the GPU until the system resets it
     pub fn is_heavy(&self) -> bool {
         self.builds || self.traces
+    }
+
+    /// Whether it may only go once the last heavy one is known to have ended well. After a failure the size that rays should
+    /// have written can be any number.
+    pub fn waits(&self) -> bool {
+        self.is_heavy() || self.sized
     }
 
     /// Names it after its first pipeline.
@@ -52,7 +62,7 @@ impl Gate {
     /// command buffer on the GPU.
     pub fn admits(&mut self, note: &Note, failures: u64) -> bool {
         // One recorded after the failure still reads what a withheld one before it should have written.
-        let withheld = note.is_heavy() && (self.withheld > 0 || note.since != failures);
+        let withheld = note.waits() && (self.withheld > 0 || note.since != failures);
         self.withheld += u32::from(withheld);
         !withheld
     }
@@ -80,6 +90,12 @@ pub struct Standing {
     broken: std::vec::Vec<(u32, u64)>,
     /// Something of this frame did not run
     spoilt: bool,
+    /// Because the GPU failed, and not only for a broken shape
+    failed: bool,
+    /// Whether a heavy one is waited for only when the next that [waits](Note::waits) comes, with other work in between
+    pub apart: bool,
+    /// The failures before the last heavy one was committed, while its end is unknown
+    pub sent: Option<u64>,
 }
 
 impl Default for Standing {
@@ -89,6 +105,9 @@ impl Default for Standing {
             traces: true,
             broken: std::vec::Vec::new(),
             spoilt: false,
+            failed: false,
+            apart: false,
+            sent: None,
         }
     }
 }
@@ -99,7 +118,7 @@ pub enum Fate {
     Commit,
     /// It was recorded without knowing of a failure.
     Withhold,
-    /// It would trace a broken shape. Nothing has failed.
+    /// It would trace a broken shape, or read a size that such rays should have written. Nothing has failed.
     Hold,
 }
 
@@ -125,6 +144,7 @@ impl Standing {
     pub fn confirm(&mut self, seen: u64, failures: u64, built: Built, whole: impl FnOnce() -> bool) -> bool {
         self.seen = Some(seen);
         self.traces = failures == seen;
+        self.failed |= !self.traces;
         if self.traces {
             self.broken
                 .retain(|&(scene, number)| scene != built.scene || number > built.known);
@@ -139,7 +159,12 @@ impl Standing {
 
     pub fn fate(&self, note: &Note, failures: u64) -> Fate {
         if !note.is_heavy() {
-            Fate::Commit
+            // The next frame clears or writes the sizes anew, and a page that no longer traces needs its other draws.
+            match (note.sized && self.spoilt, self.failed) {
+                (true, true) => Fate::Withhold,
+                (true, false) => Fate::Hold,
+                _ => Fate::Commit,
+            }
         } else if self.seen.is_some_and(|seen| seen != failures) {
             Fate::Withhold
         } else if note.traces && !self.traces {
@@ -152,6 +177,7 @@ impl Standing {
     /// Something of this frame failed or was withheld.
     pub fn spoil(&mut self) {
         self.spoilt = true;
+        self.failed = true;
     }
 
     /// Whether the image of this frame may be shown
@@ -161,13 +187,14 @@ impl Standing {
 
     pub fn frame_over(&mut self) {
         self.spoilt = false;
+        self.failed = false;
     }
 }
 
 /// Whether the submission's signals need a command buffer of their own. The last one carries them, unless it may be
 /// withheld: then whoever waits for the submission would wait for ever.
 pub fn signals_apart(last: Option<&Note>) -> bool {
-    last.is_none_or(Note::is_heavy)
+    last.is_none_or(Note::waits)
 }
 
 #[cfg(test)]

@@ -45,9 +45,57 @@ impl Note {
 /// A command buffer on its way through the GPU
 #[derive(Clone, Debug)]
 pub struct Ticket {
+    /// Its place among all, and whether a submission counts as finished with it
+    number: u64,
+    signals: bool,
     frame: u64,
     index: u32,
     note: Note,
+}
+
+/// Watches that command buffers report their end in the order in which they were committed. What a submission used is
+/// released with the last of them, so nothing before that one may still run.
+#[derive(Debug, Default)]
+struct Order {
+    committed: u64,
+    /// The highest that has ended
+    ended: u64,
+    /// Those that build or trace and have not ended
+    heavy: Vec<u64>,
+}
+
+impl Order {
+    const fn new() -> Self {
+        Self {
+            committed: 0,
+            ended: 0,
+            heavy: Vec::new(),
+        }
+    }
+
+    fn commit(&mut self, heavy: bool) -> u64 {
+        self.committed += 1;
+        if heavy {
+            self.heavy.push(self.committed);
+        }
+        self.committed
+    }
+
+    /// What is wrong with it, if anything
+    fn finish(&mut self, number: u64, signals: bool) -> Option<String> {
+        self.heavy.retain(|&one| one != number);
+        let early = self.heavy.iter().find(|&&one| signals && one < number);
+        let line = if number < self.ended {
+            let after = self.ended;
+            Some(format!("[gpu-fault] out of order: command buffer {number} ended after {after}"))
+        } else {
+            early.map(|one| {
+                format!("[gpu-fault] out of order: submission ended with command buffer {number}, and {one} still builds or traces")
+            })
+        };
+        self.ended = self.ended.max(number);
+        line
+    }
 }
 
 #[derive(Debug, Default)]
@@ -72,6 +120,7 @@ struct Frame {
 
 #[derive(Debug, Default)]
 struct Log {
+    order: Order,
     current: u64,
     frames: BTreeMap<u64, Frame>,
 }
@@ -79,17 +128,21 @@ struct Log {
 impl Log {
     const fn new() -> Self {
         Self {
+            order: Order::new(),
             current: 1,
             frames: BTreeMap::new(),
         }
     }
 
-    fn commit(&mut self, note: Note) -> Ticket {
+    fn commit(&mut self, note: Note, signals: bool) -> Ticket {
+        let number = self.order.commit(note.is_heavy());
         let frame = self.frames.entry(self.current).or_default();
         frame.committed += 1;
         frame.builds += u32::from(note.builds);
         frame.traces += u32::from(note.traces);
         Ticket {
+            number,
+            signals,
             frame: self.current,
             index: frame.committed,
             note,
@@ -108,7 +161,7 @@ impl Log {
         (start, end): (f64, f64),
         failure: Option<&str>,
     ) -> Vec<String> {
-        let mut lines = Vec::new();
+        let mut lines: Vec<_> = self.order.finish(ticket.number, ticket.signals).into_iter().collect();
         let Some(frame) = self.frames.get_mut(&ticket.frame) else {
             return lines;
         };
@@ -199,8 +252,8 @@ fn with<R>(f: impl FnOnce(&mut Log) -> R) -> R {
     f(&mut LOG.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
-pub fn commit(note: Note) -> Ticket {
-    with(|log| log.commit(note))
+pub fn commit(note: Note, signals: bool) -> Ticket {
+    with(|log| log.commit(note, signals))
 }
 
 pub fn withhold(count: u32) {
@@ -236,15 +289,28 @@ mod tests {
     }
 
     #[test]
+    fn an_end_out_of_order_is_told() {
+        let mut order = Order::new();
+        let [first, rays, light, last] = [false, true, false, false].map(|heavy| order.commit(heavy));
+        assert_eq!(order.finish(first, false), None);
+        // Later work may end before the rays, but not count as the end of a submission.
+        assert!(order.finish(last, true).unwrap().contains("4, and 2 still"));
+        assert!(order.finish(rays, false).unwrap().contains("2 ended after 4"));
+        assert!(order.finish(light, false).is_some());
+        let [rays, last] = [true, false].map(|heavy| order.commit(heavy));
+        assert_eq!((order.finish(rays, false), order.finish(last, true)), (None, None));
+    }
+
+    #[test]
     fn a_frame_has_one_line_once_its_last_command_buffer_ended() {
         let mut log = Log::new();
         assert_eq!(log.close(String::new()), None, "nothing was submitted");
-        let build = log.commit(note(true, false, ""));
-        let rays = log.commit(note(false, true, "receiver rays"));
+        let build = log.commit(note(true, false, ""), false);
+        let rays = log.commit(note(false, true, "receiver rays"), false);
         assert!(log.finish(&build, (10.0, 10.002), None).is_empty());
         assert_eq!(log.close("; confirmed after 2.5 ms".to_string()), None);
         // The next frame is submitted before this one ends.
-        let next = log.commit(note(false, false, "sky"));
+        let next = log.commit(note(false, false, "sky"), false);
         assert_eq!(
             log.finish(&rays, (10.003, 10.013), None),
             ["[gpu-heavy] 1: a build 2.0; receiver rays 10.0\n\
@@ -263,8 +329,8 @@ mod tests {
     #[test]
     fn a_failure_is_told_at_once() {
         let mut log = Log::new();
-        let build = log.commit(note(true, false, ""));
-        let _hung = log.commit(note(false, true, "receiver rays"));
+        let build = log.commit(note(true, false, ""), false);
+        let _hung = log.commit(note(false, true, "receiver rays"), false);
         assert_eq!(
             log.finish(&build, (1.0, 1.05), Some("Impacting Interactivity")),
             [
@@ -282,7 +348,7 @@ mod tests {
                 pass: Some("tile 1 of 2x1, pixels 640,0 640x720".to_string()),
                 ..note(false, true, name)
             };
-            let ticket = log.commit(note);
+            let ticket = log.commit(note, false);
             log.finish(&ticket, (1.0, 1.0 + time), failure)
         };
         part("ThreeRT probe rays", 0.003, None);
@@ -300,7 +366,7 @@ mod tests {
     #[test]
     fn a_line_tells_how_many_were_withheld() {
         let mut log = Log::new();
-        let rays = log.commit(note(false, true, "receiver rays"));
+        let rays = log.commit(note(false, true, "receiver rays"), false);
         log.withhold(6);
         log.finish(&rays, (1.0, 1.05), Some("Impacting Interactivity"));
         assert_eq!(

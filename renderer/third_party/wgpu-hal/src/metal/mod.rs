@@ -715,7 +715,7 @@ impl Queue {
         };
         let health = Arc::clone(&self.shared.health);
         line.push(move |standing| {
-            if !health.drain_committed() {
+            if !line::learn(&health, standing) || !health.drain_committed() {
                 return standing.spoil();
             }
             let found = health.failures();
@@ -748,10 +748,12 @@ impl Queue {
     /// tests. Only with a [line](Self::start_line).
     pub fn end_frame(&self, _text: String) {
         if let Some(line) = self.shared.line.get() {
-            line.end_frame(move |_standing| {
+            let health = Arc::clone(&self.shared.health);
+            line.end_frame(move |standing| {
+                let _ = line::learn(&health, standing);
                 #[cfg(feature = "fault-injection")]
                 {
-                    if !_standing.is_whole() {
+                    if !standing.is_whole() {
                         std::eprintln!("[gpu-fault] the image of a frame is not shown");
                     }
                     end_frame(_text);
@@ -899,12 +901,16 @@ fn commit(
     note: &gate::Note,
 ) -> Result<(), crate::DeviceError> {
     #[cfg(feature = "fault-injection")]
-    let (injected, ticket) = (fault_injection::next(note), frame_log::commit(note.clone()));
+    let (injected, ticket) = (
+        fault_injection::next(note),
+        frame_log::commit(note.clone(), signal.is_some()),
+    );
     #[cfg(not(feature = "fault-injection"))]
     let injected = None;
     let on_completed = {
         let health = Arc::clone(health);
         let pass = note.pass.clone().filter(|_| note.is_heavy());
+        let heavy = note.is_heavy();
         let signal = signal.map(|(sync, value)| (Arc::clone(sync), value));
         block2::RcBlock::new(move |raw: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             #[cfg(feature = "fault-injection")]
@@ -914,6 +920,9 @@ fn commit(
             #[cfg(feature = "fault-injection")]
             log_completion(unsafe { raw.as_ref() }, &ticket, injected);
             record_completion(unsafe { raw.as_ref() }, &health, &pass, injected);
+            if heavy {
+                health.end_heavy();
+            }
             if let Some((ref sync, signal_value)) = signal {
                 let mut value = sync.0.lock();
                 *value = (*value).max(signal_value);
@@ -925,6 +934,9 @@ fn commit(
     unsafe { raw.addCompletedHandler(block2::RcBlock::as_ptr(&on_completed)) };
     if !health.admit() {
         return Err(crate::DeviceError::Lost);
+    }
+    if note.is_heavy() {
+        health.begin_heavy();
     }
     raw.commit();
     Ok(())
@@ -994,26 +1006,10 @@ impl Orders {
         standing: &mut gate::Standing,
     ) -> Result<(), crate::DeviceError> {
         let signal = Some((&self.sync, self.value));
-        let mut gate = gate::Gate::default();
-        let mut held = 0_u32;
-        for (index, order) in self.list.iter().enumerate() {
+        let notes: Vec<_> = self.list.iter().map(|order| &order.note).collect();
+        let left_out = line::walk(&notes, health, standing, |index| {
+            let order = &self.list[index];
             let carries = self.extra.is_none() && index + 1 == self.list.len();
-            let failures = health.failures();
-            match standing.fate(&order.note, failures) {
-                gate::Fate::Commit => {
-                    if !gate.admits(&order.note, failures) {
-                        continue;
-                    }
-                }
-                gate::Fate::Withhold => {
-                    gate.refuse();
-                    continue;
-                }
-                gate::Fate::Hold => {
-                    held += 1;
-                    continue;
-                }
-            }
             commit(
                 &order.raw,
                 health,
@@ -1025,35 +1021,24 @@ impl Orders {
             if let Some(slot) = &order.slot {
                 slot.release();
             }
-            // The next heavy one needs to know how this one ended.
-            if order.note.is_heavy() {
-                if !health.drain_committed() {
-                    return Err(crate::DeviceError::Lost);
-                }
-                if health.failures() != failures {
-                    standing.spoil();
-                }
-            }
-        }
-        if gate.withheld() > 0 {
+            Ok(())
+        })?;
+        if left_out.withheld > 0 {
             log::warn!(
                 "Metal: withheld {} command buffers that build or trace acceleration structures, \
                  after one failed",
-                gate.withheld()
+                left_out.withheld
             );
-            standing.spoil();
-            health.withhold(gate.withheld());
         }
         #[cfg(feature = "fault-injection")]
-        if gate.withheld() + held > 0 {
+        if left_out.withheld + left_out.held > 0 {
             std::eprintln!(
-                "[gpu-fault] not committed: {} after a failure, {held} with rays through a broken shape",
-                gate.withheld()
+                "[gpu-fault] not committed: {} after a failure, {} with rays through a broken shape",
+                left_out.withheld,
+                left_out.held
             );
-            frame_log::withhold(gate.withheld() + held);
+            frame_log::withhold(left_out.withheld + left_out.held);
         }
-        #[cfg(not(feature = "fault-injection"))]
-        let _ = held;
         if let Some(raw) = &self.extra {
             commit(raw, health, signal, &gate::Note::default())?;
         }
@@ -1269,13 +1254,7 @@ impl crate::Queue for Queue {
             .submitted
             .fetch_max(signal_value, atomic::Ordering::AcqRel);
         let orders = autoreleasepool(|_| {
-            // Those without commands have no command buffer, and some share that of an earlier one.
-            let recorded: Vec<&CommandBuffer> = command_buffers
-                .iter()
-                .copied()
-                .filter(|c| !c.continued && c.raw.is_some())
-                .collect();
-            let mut list = Vec::with_capacity(recorded.len() + 1);
+            let mut list = Vec::with_capacity(command_buffers.len() + 1);
             // Drain caller-staged waits onto a dedicated command buffer
             // committed before the user CBs.
             //
@@ -1335,11 +1314,30 @@ impl crate::Queue for Queue {
                 }
             }
 
-            let last = recorded.last().copied();
+            // Those without commands have no command buffer, and some share that of an earlier one.
+            let user_start = list.len();
+            for cmd_buffer in command_buffers {
+                if cmd_buffer.continued {
+                    if list.len() > user_start {
+                        if let Some(prev) = list.last_mut() {
+                            prev.note.builds |= cmd_buffer.note.builds;
+                            prev.note.traces |= cmd_buffer.note.traces;
+                            prev.note.sized |= cmd_buffer.note.sized;
+                        }
+                    }
+                } else if let Some(ref raw) = cmd_buffer.raw {
+                    list.push(Order {
+                        raw: raw.clone(),
+                        note: cmd_buffer.note.clone(),
+                        slot: cmd_buffer.slot.clone(),
+                    });
+                }
+            }
+            let last = (list.len() > user_start).then(|| list.last().unwrap());
             let apart = gate::signals_apart(last.map(|last| &last.note));
             let extra_command_buffer = {
                 let raw = match last {
-                    Some(cmd_buf) if !apart => cmd_buf.raw.clone().unwrap(),
+                    Some(order) if !apart => order.raw.clone(),
                     // We do not bother adjusting `command_buffer_created_not_submitted`
                     // because we immediately commit this buffer.
                     _ => self
@@ -1367,11 +1365,6 @@ impl crate::Queue for Queue {
                 apart.then_some(raw)
             };
 
-            list.extend(recorded.iter().map(|cmd_buffer| Order {
-                raw: cmd_buffer.raw.clone().unwrap(),
-                note: cmd_buffer.note.clone(),
-                slot: cmd_buffer.slot.clone(),
-            }));
             Ok(Orders {
                 list,
                 extra: extra_command_buffer,
@@ -1444,7 +1437,7 @@ impl crate::Queue for Queue {
                     let health = Arc::clone(health);
                     // Without a part of its rays an image is not shown: the one before stays.
                     line.push(move |standing| {
-                        if standing.is_whole() {
+                        if line::learn(&health, standing) && standing.is_whole() {
                             showing.send(&health);
                         }
                     });

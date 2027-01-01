@@ -103,6 +103,8 @@ struct State {
     queued: u64,
     /// The frames the GPU is not done with: what `finished` is when it is
     frames: std::collections::VecDeque<u64>,
+    /// Command buffers that build or trace, submitted and not finished
+    heavy: u64,
     /// The frames that are recorded and not all committed
     queued_frames: u64,
     /// [`GpuFaults::failures`] when the queue was last seen empty
@@ -219,6 +221,19 @@ impl Health {
         }
         state.faults.in_flight += 1;
         true
+    }
+
+    /// Of those admitted, one that builds or traces
+    pub fn begin_heavy(&self) {
+        self.lock().heavy += 1;
+    }
+
+    /// Its end, which [`Self::finish`] has recorded before
+    pub fn end_heavy(&self) {
+        let mut state = self.lock();
+        state.heavy = state.heavy.saturating_sub(1);
+        drop(state);
+        self.changed.notify_all();
     }
 
     /// Records the end of an admitted command buffer that kept the GPU for `ran`. Returns whether it is the failure
@@ -378,7 +393,17 @@ impl Health {
         self.wait_for(|state| state.faults.in_flight == 0)
     }
 
+    /// Waits until nothing that builds or traces is on the GPU. Other work may be. `false`: the device is lost.
+    #[must_use]
+    pub fn drain_heavy(&self) -> bool {
+        self.wait_until(|state| state.heavy == 0, |_| ())
+    }
+
     fn wait_for(&self, done: impl Fn(&State) -> bool) -> bool {
+        self.wait_until(done, |state| state.settled = state.faults.failures())
+    }
+
+    fn wait_until(&self, done: impl Fn(&State) -> bool, then: impl Fn(&mut State)) -> bool {
         let mut stall = Stall::new(self);
         loop {
             let started = Instant::now();
@@ -395,7 +420,7 @@ impl Health {
                     return false;
                 }
                 if done(&state) {
-                    state.settled = state.faults.failures();
+                    then(&mut state);
                     return true;
                 }
             }
