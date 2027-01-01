@@ -148,6 +148,8 @@ fn ordered_page_submissions() {
         const fill = (tex, value, fresh) => n.writeTexture(tex,0,0,0,0,0,new Uint8Array(size).fill(value),0,W*4,H,W,H,1,fresh);
         const read = (tex, at) => commands([T2B, tex,0,0,0,0,0, store,at*size,W*4,H, W,H,1]);
         const image = texture();
+        // First contents go to the worker as well. The later of two is what stays.
+        fill(image, 9, true);
         fill(image, 1, true);
         submit(read(image, 0));
         // The copy before must not see this, and the one after must.

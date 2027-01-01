@@ -2174,14 +2174,12 @@ fn write_texture(c: Ctx, a: &[Value]) -> NativeResult {
         }
         let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: bpr, rows_per_image: rpi };
         let done = with(|st| {
-            if fresh(st, tex, a, c, 13) {
-                return false;
-            }
+            let fresh = fresh(st, tex, a, c, 13);
             let Some(texture) = st.slab.texture(tex).ok().filter(|t| !t.canvas).map(|t| t.tex.clone()) else { return false };
-            replay::upload(st, g.as_ref(), || {
+            replay::upload(st, g.as_ref(), fresh, || {
                 let src = src.to_vec();
                 move |queue| queue.write_texture(wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: mip, origin, aspect }, &src, layout, size)
-            }) || { crate::before_texture_upload(st, g.as_ref()); false }
+            }) || { replay::before_upload_here(st, g.as_ref(), fresh); false }
         });
         if done {
             return;
@@ -2239,11 +2237,9 @@ fn copy_external(c: Ctx, a: &[Value]) -> NativeResult {
     // The upload goes straight to the queue, after the commands before it.
     let upload = |source: image::Source<'_>| {
         let done = with(|st| {
-            if fresh(st, tex, a, c, 15) {
-                return false;
-            }
+            let fresh = fresh(st, tex, a, c, 15);
             let canvas = st.slab.texture(tex).is_ok_and(|t| t.canvas);
-            let own = kind != 3 && !canvas && replay::upload(st, g.as_ref(), || {
+            let own = kind != 3 && !canvas && replay::upload(st, g.as_ref(), fresh, || {
                 let (data, dst, params) = (source.data.to_vec(), dst.clone(), params.clone());
                 let image::Source { width, height, stride, premultiplied, .. } = source;
                 move |queue| {
@@ -2254,7 +2250,7 @@ fn copy_external(c: Ctx, a: &[Value]) -> NativeResult {
                 }
             });
             if !own {
-                crate::before_texture_upload(st, g.as_ref());
+                replay::before_upload_here(st, g.as_ref(), fresh);
             }
             own
         });

@@ -664,8 +664,11 @@ impl Worker {
                         Job::Upload(packet, upload) => {
                             flush_batch(&mut batch, &mut st, &g.device, &mut clears, &recycle_tx);
                             packet.apply(&mut st, g.as_ref(), &mut clears);
-                            // The queue puts such a write before everything it has not been given yet.
-                            flush_inline(&mut st, g.as_ref(), false);
+                            // The queue puts such a write before everything it has not been given yet. It keeps the
+                            // order of the writes themselves.
+                            if st.frame.is_some() || !st.finished.is_empty() || !st.writes.ops.is_empty() {
+                                flush_inline(&mut st, g.as_ref(), false);
+                            }
                             upload(&g.queue);
                             st.pending_uploads = true;
                             send_recycled(&recycle_tx, &mut st, None);
@@ -842,10 +845,11 @@ pub(crate) fn doom(st: &mut State, id: u32, resource: Doomed) -> Result<(), Doom
     Ok(())
 }
 
-/// Give the worker something for the queue that must follow the commands before it. Gives it back where the page has
-/// to wait for those.
-pub(crate) fn upload<F: FnOnce(&wgpu::Queue) + Send + 'static>(st: &mut State, g: &Gpu, make: impl FnOnce() -> F) -> bool {
-    if !st.replay.pending() || !concurrent(st) {
+/// Give the worker something for the queue that must follow the commands before it, or the first contents of a texture
+/// nothing has used yet: putting those in the queue's memory costs a page that loads hundreds of megabytes more than
+/// a second. False where the page has to do it.
+pub(crate) fn upload<F: FnOnce(&wgpu::Queue) + Send + 'static>(st: &mut State, g: &Gpu, fresh: bool, make: impl FnOnce() -> F) -> bool {
+    if !(fresh || st.replay.pending()) || !concurrent(st) {
         return false;
     }
     let job = Job::Upload(Packet::take(st), Box::new(make()));
@@ -861,6 +865,14 @@ pub(crate) fn upload<F: FnOnce(&wgpu::Queue) + Send + 'static>(st: &mut State, g
     }
     st.replay.progress = Progress::Encoding;
     true
+}
+
+/// The page is about to put texels in the queue itself. First contents need not wait for any commands, but the worker
+/// may hold other contents of the same texture that came before.
+pub(crate) fn before_upload_here(st: &mut State, g: &Gpu, fresh: bool) {
+    if !fresh || st.replay.pending() {
+        crate::before_texture_upload(st, g);
+    }
 }
 
 /// Time a view on the worker. The page goes on recording it meanwhile. Gives the timer back where that isn't possible.
