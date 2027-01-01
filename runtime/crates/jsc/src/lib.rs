@@ -174,14 +174,12 @@ pub fn chores(c: Ctx) {
 
 /// Settings of JavaScriptCore for a page that runs for hours, as (option, value).
 ///
-/// A function leaves its optimized code when it meets something new, say a branch it had never taken. Each time the engine
-/// doubles the calls it then waits before it optimizes again, up to 2^21 times. A large function that runs per object of a
-/// scene meets something new every few seconds, so after a minute it stays in the slowest compiled code for good. The first
-/// setting ends the doubling at 2^3. The second lets a function reach the best code after a quarter of the calls. Both cost
-/// compile time, which other cores spend.
+/// A function leaves its optimized code when it meets something new, say a branch it had never taken, and each time the engine
+/// doubles the calls it then waits before it optimizes again. A large function that runs per object of a scene meets
+/// something new every few seconds. This setting lets it reach the best code after a quarter of the calls. That costs compile
+/// time, which other cores spend. (The limit of the doubling cannot be set: the engine computes it after it read the settings.)
 #[cfg(all(feature = "jsc", not(feature = "v8")))]
-const LONG_RUNS: [(&str, &str); 2] =
-    [("JSC_reoptimizationRetryCounterMax", "3"), ("JSC_thresholdForFTLOptimizeAfterWarmUp", "16000")];
+const LONG_RUNS: [(&str, &str); 1] = [("JSC_thresholdForFTLOptimizeAfterWarmUp", "16000")];
 
 /// Tunes the engine for long runs. Call it first in `main`: the engine reads its settings once, before the first context, and
 /// no other thread may read the environment meanwhile. A setting already in the environment stays.
