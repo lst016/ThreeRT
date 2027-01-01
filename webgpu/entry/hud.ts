@@ -71,4 +71,13 @@ if (typeof chrome === "object") chrome.webview?.addEventListener("message", (e) 
   try { (window as any).applyHUD(message); }
   finally { if (message.ask) hud.answer!(message.ask, message.fonts, (answers) => ipc.postMessage(`=${message.turn} ${JSON.stringify(answers)}`)); }
 });
+// WebKit draws in a process of its own, and the page reaches it through the host's main thread. It tries once, for 15
+// seconds, and after that never paints anything again: no text and no image, only plain colors and `backdrop-filter`
+// blurs, which need no drawing. A game's first frame can hold that thread for longer. So draw something and read it back:
+// once that has worked the way is open, and only then is the view ready.
+if (typeof chrome !== "object") {
+  const probe = document.createElement("canvas").getContext("2d");
+  probe?.fillRect(0, 0, 1, 1);
+  probe?.getImageData(0, 0, 1, 1);
+}
 send({ type: "hud-ready" });

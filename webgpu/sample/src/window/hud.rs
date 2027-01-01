@@ -58,15 +58,25 @@ fn asset(files: &Files, dir: &Path, path: &str) -> Option<Response<Cow<'static, 
 struct Startup {
     waited: Duration,
     seen: Instant,
+    #[cfg(target_os = "macos")]
+    opened: Instant,
 }
 
 impl Startup {
     const LIMIT: Duration = Duration::from_secs(15);
+    /// How long the page waits for it.
+    #[cfg(target_os = "macos")]
+    const ALONE: Duration = Duration::from_secs(8);
     /// The most one turn of the loop can add.
     const TURN: Duration = Duration::from_millis(100);
 
     fn new(now: Instant) -> Self {
-        Self { waited: Duration::ZERO, seen: now }
+        Self {
+            waited: Duration::ZERO,
+            seen: now,
+            #[cfg(target_os = "macos")]
+            opened: now,
+        }
     }
 
     fn expired(&mut self, now: Instant) -> bool {
@@ -162,6 +172,14 @@ impl Hud {
             view.load_url(&self.page.borrow())?;
         }
         Ok(())
+    }
+
+    /// The view of macOS cannot do without this thread before it is ready, or it stays without a picture for good (see
+    /// webgpu/entry/hud.ts). Nothing of the page runs until then, for a few seconds at the most.
+    #[cfg(target_os = "macos")]
+    pub(super) fn starting(&self) -> bool {
+        self.view.borrow().is_some()
+            && self.loading.borrow().as_ref().is_some_and(|startup| startup.opened.elapsed() < Startup::ALONE)
     }
 
     pub(super) fn active(&self) -> bool {

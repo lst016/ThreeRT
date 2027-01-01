@@ -1275,6 +1275,17 @@ impl Preview<'_> {
         if el.exiting() {
             return;
         }
+        #[cfg(target_os = "macos")]
+        if self.hud.starting() {
+            if let Err(error) = self.pump_hud(rt::page_now()) {
+                self.fail(el, &format!("DOM overlay: {error}"));
+                return;
+            }
+            if self.hud.starting() {
+                el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(4)));
+                return;
+            }
+        }
         rt::drain();
         jsc::chores(self.ctx);
         webgpu::poll();
@@ -1297,6 +1308,11 @@ impl Preview<'_> {
             && let Err(error) = self.pump_hud(now)
         {
             self.fail(el, &format!("DOM overlay: {error}"));
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if self.hud.starting() {
+            el.set_control_flow(ControlFlow::Poll);
             return;
         }
         if el.exiting() || EXIT.with(|e| e.get()).is_some() {
