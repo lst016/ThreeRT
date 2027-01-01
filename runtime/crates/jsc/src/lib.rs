@@ -172,6 +172,43 @@ pub fn chores(c: Ctx) {
     }
 }
 
+/// Settings of JavaScriptCore for a page that runs for hours, as (option, value).
+///
+/// A function leaves its optimized code when it meets something new, say a branch it had never taken. Each time the engine
+/// doubles the calls it then waits before it optimizes again, up to 2^21 times. A large function that runs per object of a
+/// scene meets something new every few seconds, so after a minute it stays in the slowest compiled code for good. The first
+/// setting ends the doubling at 2^3. The second lets a function reach the best code after a quarter of the calls. Both cost
+/// compile time, which other cores spend.
+#[cfg(all(feature = "jsc", not(feature = "v8")))]
+const LONG_RUNS: [(&str, &str); 2] =
+    [("JSC_reoptimizationRetryCounterMax", "3"), ("JSC_thresholdForFTLOptimizeAfterWarmUp", "16000")];
+
+/// Tunes the engine for long runs. Call it first in `main`: the engine reads its settings once, before the first context, and
+/// no other thread may read the environment meanwhile. A setting already in the environment stays.
+pub fn tune_for_long_runs() {
+    #[cfg(all(feature = "jsc", not(feature = "v8")))]
+    for (name, value) in LONG_RUNS {
+        if std::env::var_os(name).is_some() {
+            continue;
+        }
+        // SAFETY: the caller promises that this is the only thread.
+        #[cfg(not(windows))]
+        unsafe {
+            std::env::set_var(name, value)
+        };
+        // The engine reads the copy of the C runtime, which `set_var` leaves as it was.
+        #[cfg(windows)]
+        {
+            unsafe extern "C" {
+                fn _putenv_s(name: *const std::ffi::c_char, value: *const std::ffi::c_char) -> i32;
+            }
+            let (name, value) = (std::ffi::CString::new(name).unwrap(), std::ffi::CString::new(value).unwrap());
+            // SAFETY: two strings that end in a zero, and the caller promises that this is the only thread.
+            unsafe { _putenv_s(name.as_ptr(), value.as_ptr()) };
+        }
+    }
+}
+
 /// Has what the page dropped collected. On Windows it is gone when this returns: JavaScriptCore frees large arrays from a
 /// timer of its run loop, which waits for [`chores`]. Elsewhere the engine is told to do it soon.
 pub fn collect(c: Ctx) {
