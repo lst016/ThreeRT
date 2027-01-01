@@ -575,7 +575,7 @@ const traceWGSL = (leaves: boolean, turns: ProbeTurns) => {
 fn probeCeiling() -> f32 { return onScreen(10.0); }
 var<workgroup> probeChance: array<f32, 64>;
 var<workgroup> probeOrder: array<u32, 64>;
-// Fixed point: three colours, the number of rays and the nearest hit.
+// Fixed point: three colours, the ${turns > 1 ? "quarters" : "number"} of rays and the nearest hit.
 var<workgroup> probeGathered: array<array<atomic<u32>, 5>, 64>;
 const PROBE_LEAST_CHANCE = 0.1;
 
@@ -723,7 +723,7 @@ fn gatherProbe(aim: ProbeAim, at: vec2f, tile: vec2u, hit: vec4f, moves: bool) {
   atomicAdd(&probeGathered[target_][0], fixed.r);
   atomicAdd(&probeGathered[target_][1], fixed.g);
   atomicAdd(&probeGathered[target_][2], fixed.b);
-  atomicAdd(&probeGathered[target_][3], 1u);
+  atomicAdd(&probeGathered[target_][3], ${turns > 1 ? "select(1u, 4u, whole)" : "1u"});
   // Zero is no ray yet, so store how close the hit is.
   atomicMax(&probeGathered[target_][4], 0xffffffffu - bitcast<u32>(min(hit.w, PROBE_FAR)));
 }
@@ -732,7 +732,12 @@ fn keepProbe(index: u32, lit: bool, lane: u32) {
   var result = ${turns > 1 ? "select(vec4f(0, 0, 0, -1), vec4f(probeRecall[lane].rgb, PROBE_WAITS), lit && !wholeProbe(index))" : "vec4f(0, 0, 0, -1)"};
   if (atomicLoad(&probeGathered[lane][3]) > 0u) {
     let sum = vec3f(vec3u(atomicLoad(&probeGathered[lane][0]), atomicLoad(&probeGathered[lane][1]), atomicLoad(&probeGathered[lane][2])));
-    result = vec4f(sum * (probeCeiling() / 67108000.0), bitcast<f32>(0xffffffffu - atomicLoad(&probeGathered[lane][4])));
+    result = vec4f(sum * (probeCeiling() / 67108000.0), bitcast<f32>(0xffffffffu - atomicLoad(&probeGathered[lane][4])));${turns > 1 ? `
+    // A quarter of a ray that lands beside its direction is not all the light from there: the last frame adds the rest.
+    if (lit && !wholeProbe(index)) {
+      let rays = f32(atomicLoad(&probeGathered[lane][3])) / 4.0;
+      result = vec4f((result.rgb + probeRecall[lane].rgb * max(0.0, 1.0 - rays)) / max(rays, 1.0), result.w);
+    }` : ""}
   }
   probeTable.slots[index].traced[lane] = pack(result);
   if (lane == 0u) { probeTable.slots[index].moving = f32(atomicLoad(&probeMoving)) / ${turns > 1 ? `select(${4 * texels / turns}.0, ${4 * texels}.0, wholeProbe(index))` : "256.0"}; }

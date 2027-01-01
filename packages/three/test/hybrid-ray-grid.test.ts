@@ -131,7 +131,11 @@ test("probes trace a part of their rays in turn, and by default all of them", ()
   for (const turns of [2, 4] as const) {
     assert.match(code(turns), new RegExp(`select\\(${64 / turns}u, 64u, whole_\\)`));
     assert.match(code(turns), new RegExp(`% ${8 / turns}u == 0u`));
+    // A whole ray counts four quarters and a quarter one; the last frame fills up what is missing.
+    assert.match(code(turns), /probeGathered\[target_\]\[3\], select\(1u, 4u, whole\)/);
+    assert.match(code(turns), /probeRecall\[lane\]\.rgb \* max\(0\.0, 1\.0 - rays\)\) \/ max\(rays, 1\.0\)/);
   }
+  assert.doesNotMatch(code(), /1\.0 - rays/);
   // Every direction has its turn within two rounds of the jitter, and never waits for as long as a cell of the cache keeps.
   for (const turns of [2, 4]) for (let texel = 0; texel < 64; texel++) for (let tile = 0; tile < 4; tile++) {
     const x = (texel % 8) ^ (tile % 2), y = (texel >> 3) ^ (tile >> 1), last = [] as number[];
