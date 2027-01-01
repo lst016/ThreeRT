@@ -349,6 +349,37 @@ test("sparse rows skip large gaps, preserve canceled/out-of-order changes and re
   assert.equal(rows.upload(device), 0);
 });
 
+test("rows set in any order send what changed and little else", () => {
+  const rows = new Rows(16), slots = 4096, gpu = new Float32Array(slots * 16);
+  rows.buffer = { size: gpu.byteLength } as GPUBuffer;
+  let last = -1;
+  const device = { queue: { writeBuffer(_b: GPUBuffer, offset: number, data: Float32Array, first: number, count: number) {
+    assert.ok(offset / 4 > last, "in order, without an overlap");
+    last = offset / 4 + count - 1;
+    gpu.set(data.subarray(first, first + count), offset / 4);
+  } } } as unknown as GPUDevice;
+  const edit = (slot: number, value: number) => rows.set(slot, new Float32Array(16).fill(value));
+  edit(slots - 1, 1);
+  rows.upload(device);
+  let seed = 1;
+  const random = (n: number) => (seed = seed * 48271 % 2147483647) % n;
+  for (let round = 2; round < 40; round++) {
+    const want = gpu.slice(), changed = new Set<number>();
+    rows.begin();
+    rows.retain(slots - 1);
+    for (let k = 0; k < 12; k++) {
+      const slot = random(slots);
+      changed.add(slot);
+      edit(slot, round);
+      want.fill(round, slot * 16, slot * 16 + 16);
+    }
+    last = -1;
+    const bytes = rows.upload(device);
+    assert.deepEqual(gpu, want);
+    assert.ok(bytes >= changed.size * 64 && bytes <= changed.size * (64 + 4096), `${bytes} for ${changed.size} rows`);
+  }
+});
+
 test("hybrid forwards to an ordinary WebGPURenderer without native ray queries", () => {
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera();
