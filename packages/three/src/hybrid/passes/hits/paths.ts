@@ -510,7 +510,7 @@ fn sharedLight(row: MaterialRow, p: vec3f, ng: vec3f, d: vec3f) -> vec4f {
 ${queued && sharesRadiance ? `// The same for the first hit of a ray, with the air in front of it.
 fn sharedAtHit(resolved: ResolvedHit, bary: vec2f, t: f32, origin: vec3f, d: vec3f) -> vec4f {
   let p = origin + d * t;
-  if (!shares(resolved.row) || t * pathSpread <= cellWidth(p)) { return vec4f(0); }
+  if (!shares(resolved.row) || t * pathSpread <= leavingWidth(p)) { return vec4f(0); }
   let ng = readSurface(resolved, bary, p, d, 1u).input.ng;
   let light = sharedLight(resolved.row, p, ng, d);
   ${sceneFog && !localMedia ? `let props = ${materialOf("resolved.row")};
@@ -631,7 +631,7 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, shar
     ${sceneFog ? (layers ? "travelled += hit.t - passed;" : "travelled += hit.t - begin;") : ""}
     ${sharesRadiance ? `// One that has to be shaded only shares the indirect light that arrives.${queued ? " One that resumes has asked already." : ""}
     let cacheable = shares(row);
-    if (cacheable && !pathShades${queued ? " && (ix > 0u || !resumes)" : ""} && hit.t * pathSpread > cellWidth(p)) {
+    if (cacheable && !pathShades${queued ? " && (ix > 0u || !resumes)" : ""} && hit.t * pathSpread > leavingWidth(p)) {
       let light = sharedLight(row, p, ng, d);
       if (light.w > 0.0) {
         result += throughput * light.rgb;

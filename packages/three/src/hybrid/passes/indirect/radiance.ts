@@ -193,7 +193,8 @@ fn beginPath(cell: vec2u, ray: u32, mirror: bool, spread: f32, leads: bool) {
 }
 fn pathEnd() -> f32 { return select(params.secondaryDistance, min(pathReach, params.secondaryDistance), pathReach > 0.0); }
 
-// A cell is a twentieth of its distance wide, and nearby it keeps a size in
+// The light that arrives varies slowly along a surface, so its cells are wide.
+// Such a cell is a twentieth of its distance wide, and nearby it keeps a size in
 // metres, or less in a scene of another unit. The lens makes no difference,
 // because rays also land beside and behind the camera: finer cells fill the
 // table, and a place without a cell has to light every ray by itself. An
@@ -203,9 +204,17 @@ fn cellWidth(p: vec3f) -> f32 {
   return max(max(0.05 * away, min(0.14, 0.08 * away)), max(params.normalBias * 4.0, 1e-6));
 }
 
+// The light that leaves has the colour of the surface. In a wide cell with few
+// directions a red coat and the ground beside it are one, and the ground around
+// a moving crowd turns red in blots. These cells span a fixed part of the view.
+fn leavingWidth(p: vec3f) -> f32 {
+  let view = select(1.0, distance(p, params.eye), params.perspective != 0.0) * length(params.worldFromClip[1].xyz);
+  return max(max(0.04, 16.0 * f32(stride) / f32(textureDimensions(depth).y)) * view, max(params.normalBias * 4.0, 1e-6));
+}
+
 fn radianceSlot(p: vec3f, n: vec3f, level: i32, claim: bool) -> u32 {
   let voxel = radiance_voxel(p, n, level);
-  let key = radiance_key(voxel, level, radiance_direction(n, false), false);
+  let key = radiance_key(voxel, level, radiance_direction(n, true), true);
   for (var i = 0u; i < 4u; i++) {
     let slot = (key.x + i) & ${cells - 1}u;
     if (atomicLoad(&radiance.tags[slot]) == key.y) { return slot; }
@@ -240,7 +249,7 @@ fn markCell(slot: u32, marks: u32, p: vec3f, n: vec3f, lights: u32) {
 // light has no ray. It stays at its point, or it could reach behind a thin wall.
 fn findCell(p: vec3f, n: vec3f, d: vec3f, claim: bool, arriving: bool) -> u32 {
   let u = vec3f(vec3u(pathNoise, pathNoise >> 10u, pathNoise >> 20u) & vec3u(1023u)) / 1024.0;
-  let level = i32(floor(log2(cellWidth(p)) + 0.3 * (u.z - 0.5)));
+  let level = i32(floor(log2(select(leavingWidth(p), cellWidth(p), arriving)) + 0.3 * (u.z - 0.5)));
   if (claim) { return radianceSlot(p, n, level, true); }
   let frame = basis(n);
   var offset = frame * vec3f((u.xy - 0.5) * exp2(f32(level)), 0.0);
