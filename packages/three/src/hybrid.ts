@@ -3,6 +3,7 @@
 // This pass supplies visibility to its lighting context from a GPU ray query.
 import * as THREE from "three/webgpu";
 import { listingPipeline, compilesDraws, nativeBackend, type Draw } from "./three-compat.ts";
+import { ShaderSteps, type Nodes, type RenderObject } from "./shader-steps.ts";
 import { HybridViews, hasBeautyOutput, isRayTracingView } from "./hybrid/views.ts";
 import { readableBuffers } from "./hybrid/view/draws/covered.ts";
 import { meshletPipeline } from "./hybrid/view/draws/meshlet.ts";
@@ -349,6 +350,10 @@ function gpuTime(milliseconds: number) {
   return milliseconds;
 }
 
+/** What Three gives `_renderObjectDirect`. */
+export type DirectDraw = [object: THREE.Object3D, material: THREE.Material, scene: unknown, camera: unknown, lights: unknown, group: unknown,
+  clipping: unknown, id?: string | null];
+
 /** WebGPURenderer with a lazily allocated main-view pass. Three owns the device. */
 export class HybridRenderer extends THREE.WebGPURenderer {
   private fallback?: HybridStats;
@@ -389,6 +394,16 @@ export class HybridRenderer extends THREE.WebGPURenderer {
    * that is loading can spread the work. */
   translateMaterials(object: THREE.Object3D) {
     this.ensurePass()?.translateMaterials(object);
+  }
+
+  private readonly steps = new ShaderSteps(() => (this as unknown as { _nodes?: Nodes })._nodes);
+
+  /** Goes on with the shaders of one draw for about `ms` (0 only asks), where a page prepares what it does not show yet. Takes the
+   * arguments of `_renderObjectDirect` while the renderer is in the pass that would make this draw. True once the draw
+   * can be made without a wait for its shaders. */
+  protected buildShaders(ms: number, ...[object, material, scene, camera, lights, , clipping, id]: DirectDraw): boolean {
+    const three = this as unknown as { _objects: { get(...args: unknown[]): RenderObject }; _currentRenderContext: unknown };
+    return this.steps.advance(three._objects.get(object, material, scene, camera, lights, three._currentRenderContext, clipping, id), ms);
   }
 
   /** Draws the view at a share of its finest scale (1 is `renderScale`), whatever targetFps would do. Null gives it back. */
