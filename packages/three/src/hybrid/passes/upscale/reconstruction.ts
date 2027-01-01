@@ -33,6 +33,20 @@ export function historyAttachment(target: THREE.RenderTarget, mrt: boolean) {
       !color.internalFormat && (!color.colorSpace || color.colorSpace === THREE.LinearSRGBColorSpace)) return color;
 }
 
+/** What a page can still change before the picture is enlarged. */
+export interface SmallView {
+  /** Bound when the hook is called: linear HDR color, and the depth of the same samples. Draw over it without clearing. */
+  readonly target: THREE.RenderTarget;
+  readonly color: THREE.Texture;
+  readonly depth: THREE.Texture;
+  /** Its projection has the offset of this frame's samples, so that it fits the depth. */
+  readonly camera: THREE.PerspectiveCamera;
+}
+
+/** Set on a renderer: called for every traced picture that is about to be enlarged. An effect which reads the depth
+ * belongs here. Behind the upscaler it would see the depth in blocks, and they move with the samples of every frame. */
+export interface BeforeUpscale { beforeUpscale?: ((view: SmallView) => void) | null }
+
 /** The frame's way through the reconstruction. Planning changes no history, so
  * a frame that is not drawn after all loses nothing. */
 export interface DisplayPlan extends FramePlan {
@@ -262,6 +276,14 @@ export class Reconstruction {
     };
     const upscale = (surfaces: NormalTarget) => {
       gbuffer = surfaces;
+      const { beforeUpscale } = renderer as BeforeUpscale;
+      if (beforeUpscale && provider && input.depthTexture && camera instanceof THREE.PerspectiveCamera) {
+        const depth = input.depthTexture;
+        graph.addExternalPass("Before upscale", () => {
+          renderer.setRenderTarget(input);
+          beforeUpscale({ target: input, color: source, depth, camera });
+        });
+      }
       const color = get(source);
       if (this.offline && native.hasOidn) graph.addExternalPass("Offline denoiser", () => {
         if (native.denoiseHdr(color, exposure)) stats.denoiser = "oidn";
