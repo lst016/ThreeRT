@@ -1386,8 +1386,10 @@ export class VisibilityPass {
     const { contextNode: original } = renderer;
     const target = renderer.getRenderTarget();
     const isolate = this.meshes.batched && target && !renderer.getMRT();
-    const enabled = renderer.shadowMap.enabled, { backgroundNode } = scene;
+    const enabled = renderer.shadowMap.enabled, { backgroundNode, matrixWorldAutoUpdate } = scene;
     try {
+      // The selection of this frame has placed everything. The rays and the G-buffer show it there.
+      if (!view.collect) scene.matrixWorldAutoUpdate = false;
       if (stats.lights) renderer.shadowMap.enabled = true;
       const variant = view.variant ?? this.current!.variant;
       if (isolate) {
@@ -1408,6 +1410,7 @@ export class VisibilityPass {
       // The shaders of a compile are built later, as if it still drew.
       this.lighting.state.drawing = !!view.collect;
       scene.backgroundNode = backgroundNode;
+      scene.matrixWorldAutoUpdate = matrixWorldAutoUpdate;
       if (isolate) renderer.setMRT(null);
       renderer.contextNode = original;
       renderer.shadowMap.enabled = enabled;
